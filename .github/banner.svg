@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="uncharted-nx">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="uncharted-golden-abyss-nx">
 <defs><linearGradient id="c" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d3b3e"/><stop offset=".62" stop-color="#d98a3d"/><stop offset="1" stop-color="#f2c879"/></linearGradient></defs>
 <rect width="1200" height="300" fill="url(#c)"/><circle cx="930" cy="176" r="52" fill="#fbe3ae"/>
-<path d="M0 220 L140 150 L250 205 L390 120 L520 210 L650 165 L790 225 L920 175 L1060 230 L1200 160 V300 H0Z" fill="#145054"/>
+<path d="M0 220 L140 150 L250 205 L390 162 L520 210 L650 165 L790 225 L920 175 L1060 230 L1200 160 V300 H0Z" fill="#145054"/>
 <path d="M0 258 L180 212 L360 262 L560 222 L760 268 L960 226 L1200 262 V300 H0Z" fill="#0a2628"/>
-<text x="60" y="104" font-family="Segoe UI,Arial,sans-serif" font-size="62" font-weight="700" fill="#fff">uncharted-nx</text>
-<text x="62" y="140" font-family="Segoe UI,Arial,sans-serif" font-size="23" fill="#fff">Golden Abyss, recompilado para o Nintendo Switch</text></svg>
+<text x="60" y="104" font-family="Segoe UI,Arial,sans-serif" font-size="62" font-weight="700" fill="#fff">uncharted-golden-abyss-nx</text>
+<text x="62" y="140" font-family="Segoe UI,Arial,sans-serif" font-size="23" fill="#fff">O jogo do PS Vita, recompilado para o Nintendo Switch</text></svg>

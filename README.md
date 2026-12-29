@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src=".github/banner.svg" alt="uncharted-nx" width="100%">
+<img src=".github/banner.svg" alt="uncharted-golden-abyss-nx" width="100%">
 
 # Uncharted: Golden Abyss — port para Nintendo Switch
 
@@ -66,6 +66,8 @@ sdmc:/switch/uncharted-nx/
 ├── settings.ini        as opções
 └── log.txt             o registro da última partida
 ```
+
+A pasta e o `.nro` continuam se chamando `uncharted-nx`: o programa procura os arquivos nesse caminho.
 
 3. Abra por um **atalho na HOME** (o sphaira cria), não pelo Álbum: no modo applet a memória não basta.
 
