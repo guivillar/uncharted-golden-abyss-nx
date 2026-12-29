@@ -1,5 +1,7 @@
 # Como funciona
 
+**Português** · [English](ARCHITECTURE.en.md)
+
 ```
 código do jogo em C (gerado no seu PC)
         │  platform/rt/rt.h

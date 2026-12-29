@@ -1,5 +1,7 @@
 # Histórico de versões
 
+**Português** · [English](CHANGELOG.en.md)
+
 Cada versão foi testada no console antes da seguinte. Todas são de 28/12/2026. O repositório começa na 0.13.0;
 as anteriores estão aqui como registro.
 

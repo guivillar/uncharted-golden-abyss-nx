@@ -1,5 +1,7 @@
 # Guia de uso
 
+**Português** · [English](USER_GUIDE.en.md)
+
 ## Abrir
 
 Sempre pelo atalho na HOME. Pelo Álbum o console dá pouca memória, e o `log.txt` avisa: `opened as an applet`.

@@ -1,5 +1,7 @@
 # Montar o port
 
+**Português** · [English](BUILDING.en.md)
+
 O resultado contém o código do seu jogo. **É só para uso próprio.**
 
 ## O que é preciso

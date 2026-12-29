@@ -56,11 +56,11 @@ Measured on the console with the CPU at 2499 MHz and the GPU at 1075 MHz. **Stoc
 | Shootout | — | 30 fps |
 | First NPCs appearing | — | one short dip, to about 26 fps |
 
-How it got there: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) (in Portuguese).
+How it got there: [docs/PERFORMANCE.en.md](docs/PERFORMANCE.en.md).
 
 ## Installation
 
-1. Prepare the game on a PC with abyssport and build `uncharted-nx.nro`: [docs/BUILDING.md](docs/BUILDING.md) (in Portuguese).
+1. Prepare the game on a PC with abyssport and build `uncharted-nx.nro`: [docs/BUILDING.en.md](docs/BUILDING.en.md).
 2. Copy to the SD card:
 
 ```
@@ -94,7 +94,7 @@ The folder and the `.nro` are still named `uncharted-nx`: the program looks for 
   abyssport and has not been tested here.
 - **Tilting:** the port does not read the gyroscope; the left stick does the tilting.
 
-More in [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (in Portuguese).
+More in [docs/USER_GUIDE.en.md](docs/USER_GUIDE.en.md).
 
 ## Settings
 
@@ -123,20 +123,18 @@ On Windows, with Docker running and the Vulkan driver at `work\libvulkan.a`:
 build.cmd "C:\path\to\PCSA00029\recomp"
 ```
 
-The full steps are in [docs/BUILDING.md](docs/BUILDING.md) (in Portuguese).
+The full steps are in [docs/BUILDING.en.md](docs/BUILDING.en.md).
 
 ## Documentation
 
-These documents are in Portuguese for now.
-
 | | |
 |---|---|
-| [CHANGELOG.md](CHANGELOG.md) | the 13 versions, from the first test to 30 fps |
-| [docs/BUILDING.md](docs/BUILDING.md) | preparing the game, building and copying to the card |
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | settings, controls, logs and what to do if something fails |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | what the limits were and what was done |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how the port works |
-| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | projects used and their licenses |
+| [CHANGELOG.en.md](CHANGELOG.en.md) | the 13 versions, from the first test to 30 fps |
+| [docs/BUILDING.en.md](docs/BUILDING.en.md) | preparing the game, building and copying to the card |
+| [docs/USER_GUIDE.en.md](docs/USER_GUIDE.en.md) | settings, controls, logs and what to do if something fails |
+| [docs/PERFORMANCE.en.md](docs/PERFORMANCE.en.md) | what the limits were and what was done |
+| [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) | how the port works |
+| [THIRD_PARTY_NOTICES.en.md](THIRD_PARTY_NOTICES.en.md) | projects used and their licenses |
 
 ## Rules of this repository
 
@@ -162,4 +160,4 @@ An unofficial, non-commercial fan project, not affiliated with Sony Interactive 
 Nintendo. Trademarks belong to their owners. Use your own copy, and do not share the game's files or the `.nro` you build.
 
 Code under the [GPL 2.0 or later](LICENSE), the same as abyssport; the exceptions are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[THIRD_PARTY_NOTICES.en.md](THIRD_PARTY_NOTICES.en.md).

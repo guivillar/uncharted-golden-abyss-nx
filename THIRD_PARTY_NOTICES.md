@@ -1,5 +1,7 @@
 # Avisos de terceiros
 
+**Português** · [English](THIRD_PARTY_NOTICES.en.md)
+
 O código próprio e o patch do abyssport estão sob a GPL 2.0 ou posterior ([LICENSE](LICENSE)).
 
 ## Incluído neste repositório
