@@ -12,6 +12,8 @@
 ![Versão](https://img.shields.io/badge/vers%C3%A3o-0.13.0-d98a3d?style=flat-square)
 ![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-2ea44f?style=flat-square)
 
+**Português** · [English](README.en.md)
+
 [Estado](#estado) · [Desempenho](#desempenho) · [Instalação](#instalação) · [Controles](#controles) · [Opções](#opções) · [Compilar](#compilar) · [Regras](#regras-deste-repositório) · [Créditos](#créditos)
 
 </div>
@@ -19,6 +21,11 @@
 > [!IMPORTANT]
 > **O jogo não está aqui, nem um `.nro` pronto.** O executável é feito a partir do código do jogo, então cada um monta
 > o seu, com a própria cópia. As releases trazem só o código do port.
+
+> [!NOTE]
+> **Feito com inteligência artificial.** O código deste port, os scripts e a documentação foram escritos com o
+> [Claude Code](https://claude.com/claude-code), da Anthropic. O dono do repositório definiu os objetivos e testou cada
+> versão no console. O abyssport e os outros projetos usados são dos seus autores: veja os [Créditos](#créditos).
 
 ## O que é
 
