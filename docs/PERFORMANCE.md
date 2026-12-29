@@ -2,7 +2,7 @@
 
 **Português** · [English](PERFORMANCE.en.md)
 
-Medições no console, com overclock (CPU 2499 MHz, GPU 1075 MHz), salvo onde indicado. A meta era 30 fps, o ritmo
+Medições no console, com overclock (CPU 2499 MHz, GPU 1075 MHz, memória 1600 MHz), salvo onde indicado. A meta era 30 fps, o ritmo
 original do jogo.
 
 | Versão | O que limitava | O que mudou | Resultado |

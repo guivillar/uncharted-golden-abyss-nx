@@ -48,7 +48,7 @@ Game version: **1.00, US release, PCSA00029**. Tested on a Mariko Switch, firmwa
 
 ## Performance
 
-Measured on the console with the CPU at 2499 MHz and the GPU at 1075 MHz. **Stock clocks have not been measured.**
+Measured on the console with the CPU at 2499 MHz, the GPU at 1075 MHz and memory at 1600 MHz. **Stock clocks have not been measured.**
 
 | Scene | First playable version (0.4) | Current (0.13), high resolution |
 |---|---|---|
@@ -56,7 +56,28 @@ Measured on the console with the CPU at 2499 MHz and the GPU at 1075 MHz. **Stoc
 | Shootout | — | 30 fps |
 | First NPCs appearing | — | one short dip, to about 26 fps |
 
-How it got there: [docs/PERFORMANCE.en.md](docs/PERFORMANCE.en.md).
+### Overclock profile
+
+| | CPU | GPU | Memory |
+|---|---|---|---|
+| Handheld and TV | 2499 MHz | 1075 MHz | 1600 MHz |
+
+This is the profile used in every test from 0.5 on, with 4IFIR (`sdmc:/config/4IFIR/config.ini`):
+
+```ini
+[05968960AC494000]
+handheld_cpu=2499
+handheld_gpu=1075
+handheld_mem=1600
+docked_cpu=2499
+docked_gpu=1075
+docked_mem=1600
+```
+
+The number in brackets is the ID of the HOME menu shortcut. Check yours on the `nx: title` line of `log.txt`: it changes with
+the path of the `.nro`. These clocks are for a Mariko Switch and are above stock; use them at your own risk.
+
+How it got to 30 fps: [docs/PERFORMANCE.en.md](docs/PERFORMANCE.en.md).
 
 ## Installation
 

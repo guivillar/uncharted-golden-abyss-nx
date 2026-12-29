@@ -2,7 +2,7 @@
 
 [Português](PERFORMANCE.md) · **English**
 
-Measured on the console, overclocked (CPU 2499 MHz, GPU 1075 MHz) unless stated otherwise. The goal was 30 fps, the game's
+Measured on the console, overclocked (CPU 2499 MHz, GPU 1075 MHz, memory 1600 MHz) unless stated otherwise. The goal was 30 fps, the game's
 original pace.
 
 | Version | What was the limit | What changed | Result |

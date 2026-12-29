@@ -48,7 +48,7 @@ Versão do jogo: **1.00 americana, PCSA00029**. Testado em um Switch Mariko, no 
 
 ## Desempenho
 
-Medido no console, com CPU a 2499 MHz e GPU a 1075 MHz. **Sem overclock não foi medido.**
+Medido no console, com CPU a 2499 MHz, GPU a 1075 MHz e memória a 1600 MHz. **Sem overclock não foi medido.**
 
 | Cena | Primeira versão jogável (0.4) | Atual (0.13), em alta resolução |
 |---|---|---|
@@ -56,7 +56,28 @@ Medido no console, com CPU a 2499 MHz e GPU a 1075 MHz. **Sem overclock não foi
 | Tiroteio | — | 30 fps |
 | Entrada dos primeiros NPCs | — | uma queda breve, para cerca de 26 fps |
 
-Como se chegou aí: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+### Perfil de overclock
+
+| | CPU | GPU | Memória |
+|---|---|---|---|
+| Portátil e TV | 2499 MHz | 1075 MHz | 1600 MHz |
+
+É o perfil usado em todos os testes a partir da 0.5, no 4IFIR (`sdmc:/config/4IFIR/config.ini`):
+
+```ini
+[05968960AC494000]
+handheld_cpu=2499
+handheld_gpu=1075
+handheld_mem=1600
+docked_cpu=2499
+docked_gpu=1075
+docked_mem=1600
+```
+
+O número entre colchetes é o ID do atalho na HOME. Confira o seu na linha `nx: title` do `log.txt`: ele muda conforme o
+caminho do `.nro`. Esses clocks são de um Switch Mariko e estão acima dos de fábrica; use por sua conta e risco.
+
+Como se chegou aos 30 fps: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Instalação
 
