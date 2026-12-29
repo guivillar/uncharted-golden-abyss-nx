@@ -1,0 +1,1472 @@
+diff --git a/src/core/main.c b/src/core/main.c
+index 9c994d6..cb493e7 100644
+--- a/src/core/main.c
++++ b/src/core/main.c
+@@ -70,6 +70,7 @@ uint32_t guest_alloc(uint32_t size, uint32_t align) {
+ 	if (a + size > GUEST_HEAP_END || a + size < a) { fprintf(stderr, "guest heap exhausted (%#x)\n", size); exit(3); }
+ 	heap_top = a + size;
+ 	pthread_mutex_unlock(&host_lock);
++	plat_commit(G(a), size);
+ 	return a;
+ }
+ 
+@@ -102,6 +103,7 @@ static void summary(const char *why) {
+ 	for (int i = 0; i < ncounts; i++)
+ 		fprintf(stderr, "  %8llu  %s%s\n", (unsigned long long)counts[i].n, counts[i].name,
+ 		        hle_find(counts[i].name) ? "" : "   (stub)");
++	if (nlasts > 64) nlasts = 64;
+ 	summary_threads();
+ 	{ extern void kernel_report_locks(void); kernel_report_locks(); }   /* who holds what the waiting threads want */
+ 	{ extern void gxm_sony_report(void); gxm_sony_report(); }   /* RECOMP_GXM_CHECK's findings */
+@@ -124,14 +126,58 @@ static int nmodules;
+ void recomp_register_module(const char *name, GuestFn (*lookup)(uint32_t), const char *(*import_name)(uint32_t), int (*is_arm)(uint32_t)) {
+ 	if (nmodules < 16) modules[nmodules++] = (Module){name, lookup, import_name, is_arm};
+ }
++#ifdef __SWITCH__
++#define NXMAP 32768   /* insert-only: the key is published last, a reader never sees half an entry */
++typedef struct { uint32_t key; const void *v; } NxEnt;
++static NxEnt nx_main[NXMAP], nx_any[NXMAP], nx_name[NXMAP];
++static pthread_mutex_t nx_map_m = PTHREAD_MUTEX_INITIALIZER;
++static inline int nx_get(const NxEnt *t, uint32_t a, const void **v) {
++	for (uint32_t h = (a >> 1) * 2654435761u >> 17, k = 0; k < 16; k++, h = (h + 1) & (NXMAP - 1)) {
++		const uint32_t e = __atomic_load_n(&t[h].key, __ATOMIC_ACQUIRE);
++		if (e == a) { *v = t[h].v; return 1; }
++		if (!e) return 0;
++	}
++	return 0;
++}
++static void nx_put(NxEnt *t, uint32_t a, const void *v) {
++	if (!a) return;
++	pthread_mutex_lock(&nx_map_m);
++	for (uint32_t h = (a >> 1) * 2654435761u >> 17, k = 0; k < 16; k++, h = (h + 1) & (NXMAP - 1)) {
++		if (t[h].key == a) break;
++		if (!t[h].key) { t[h].v = v; __atomic_store_n(&t[h].key, a, __ATOMIC_RELEASE); break; }
++	}
++	pthread_mutex_unlock(&nx_map_m);
++}
++extern GuestFn __real_recomp_lookup(uint32_t a);
++GuestFn __wrap_recomp_lookup(uint32_t a) {
++	const void *v; if (nx_get(nx_main, a, &v)) return (GuestFn)v;
++	GuestFn f = __real_recomp_lookup(a); if (f) nx_put(nx_main, a, (const void *)f);
++	return f;
++}
++static GuestFn guest_lookup_slow(uint32_t a);
++GuestFn guest_lookup(uint32_t a) {
++	const void *v; if (nx_get(nx_any, a, &v)) return (GuestFn)v;
++	GuestFn f = guest_lookup_slow(a); if (f) nx_put(nx_any, a, (const void *)f);
++	return f;
++}
++static GuestFn guest_lookup_slow(uint32_t a) {
++	GuestFn f = __real_recomp_lookup(a);
++#else
+ GuestFn guest_lookup(uint32_t a) {
+ 	GuestFn f = recomp_lookup(a);
++#endif
+ 	for (int i = 0; !f && i < nmodules; i++) f = modules[i].lookup(a);
+ 	return f;
+ }
+ static const char *import_name_any(uint32_t a) {
++#ifdef __SWITCH__
++	const void *v; if (nx_get(nx_name, a, &v)) return v;
++#endif
+ 	const char *n = recomp_import_name(a);
+ 	for (int i = 0; !n && i < nmodules; i++) n = modules[i].import_name(a);
++#ifdef __SWITCH__
++	nx_put(nx_name, a, n);
++#endif
+ 	return n;
+ }
+ static struct { uint32_t addr; char name[60]; } *exports;   /* every loaded module's (images' EXPT records) */
+@@ -389,6 +435,10 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
+ 		}
+ 	}
+ 	gfxcov_api(name, fn, c, 0);   /* RECOMP_GFX_COVERAGE */
++#ifdef __SWITCH__
++	if (!my_last) { const int i = __atomic_load_n(&nlasts, __ATOMIC_RELAXED) < 64 ? __atomic_fetch_add(&nlasts, 1, __ATOMIC_RELAXED) : 64; static __thread Last spare; my_last = i < 64 ? &lasts[i] : &spare; }
++	my_last->name = name; my_last->lr = c->r[14]; my_last->r0 = c->r[0]; my_last->r1 = c->r[1]; my_last->n++;
++#else
+ 	pthread_mutex_lock(&host_lock);
+ 	uint64_t k = ++ncalls;
+ 	count(name);
+@@ -399,6 +449,7 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
+ 		        name, c->r[0], c->r[1], c->r[2], c->r[3], c->r[14], fn ? "" : "  (stub)");
+ 	if (k >= budget) { summary("budget reached"); exit(0); }
+ 	pthread_mutex_unlock(&host_lock);
++#endif
+ 	uint32_t a0 = c->r[0], a1 = c->r[1], a2 = c->r[2], a3 = c->r[3];
+ 	/* no implementation and no module export: the call returns 0 -- or, for the device/network
+ 	 * families the host doesn't emulate (NP, networking, HTTP/SSL, voice chat, Near), that family's
+@@ -478,6 +529,7 @@ static void load_image(const char *path) {
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		uint32_t h[3];
+ 		if (fread(h, 4, 3, f) != 3) { fprintf(stderr, "%s: truncated\n", path); exit(1); }
++		plat_commit(G(h[0]), h[1]);
+ 		if (h[2] && fread(G(h[0]), 1, h[1], f) != h[1]) { fprintf(stderr, "%s: truncated\n", path); exit(1); }
+ 		fprintf(stderr, "loaded %#010x %#9x%s\n", h[0], h[1], h[2] ? "" : " (zero)");
+ 		if (nseg < 64) { seg_lo[nseg] = h[0]; seg_hi[nseg] = h[0] + h[1]; nseg++; }
+diff --git a/src/core/settings.c b/src/core/settings.c
+index 603124a..73c2470 100644
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -132,7 +132,7 @@ static void save_layer(int layer, const char *header) {
+ 	if (!f) return;
+ 	fprintf(f, "%s\n", header);
+ 	for (int j = 0; j < m.n; j++) fprintf(f, "%s = %s\n", m.key[j], m.val[j]);
+-	if (fclose(f) == 0) rename(tmp, file[layer]);   /* whole or not at all */
++	if (fclose(f) == 0) { if (rename(tmp, file[layer])) { remove(file[layer]); rename(tmp, file[layer]); } }   /* (the Switch's rename does not replace a file) */   /* whole or not at all */
+ }
+ void settings_save(void) {
+ 	pthread_mutex_lock(&mx);
+@@ -140,3 +140,5 @@ void settings_save(void) {
+ 	save_layer(SHARED, "# abyssport's settings that outlive a copy of the game (the in-game menu writes them; src/core/settings.h)");
+ 	pthread_mutex_unlock(&mx);
+ }
++
++/* p13 */
+diff --git a/src/game/hooks.c b/src/game/hooks.c
+index bbd9729..ce1e5d7 100644
+--- a/src/game/hooks.c
++++ b/src/game/hooks.c
+@@ -630,7 +630,7 @@ void recomp_hook_uc_balance_tick(Cpu *c) { (void)c; extern void window_tilt_tick
+  * 0x818c9cd0), the same move-controller base -- its slot 3, fn_811e1016, ran on every frame of a 3218-frame count
+  * window down the slide (the canoe's and the balance's slot 3: none) */
+ void recomp_hook_uc_slide_tick(Cpu *c) { (void)c; extern void window_tilt_tick(int kind); window_tilt_tick(2); }
+-static void uc_menu_scan(void); static int uc_ptr(uint32_t p);
++static void uc_menu_scan(void); static int uc_ptr(uint32_t p); static int uc_menu_n;
+ /* RECOMP_UC_LUA=<code>[@@<frame> <code>...] (the first at RECOMP_UC_LUA_AT=<frame>, default 600): each piece of Lua run
+  * once in the game's main script state, on its own thread between frames, at its frame -- a test reaching a place
+  * without walking there (Player:Teleport("<locator or hotbox>"); a level's own objects are not the main state's
+@@ -664,7 +664,7 @@ static void uc_lua_exec(Cpu *c) {
+ void recomp_hook_uc_items_reset(Cpu *c) {
+ 	uint32_t n = RD32(c->r[0] + 0xeac);
+ 	if (n > uc_items_peak) uc_items_peak = n;
+-	uc_menu_scan();   /* (once a frame, the menus' too: the renderer runs under them) */
++	{ static unsigned skip; if (uc_menu_n || !(++skip & 3)) { uc_menu_n = 0; uc_menu_scan(); } }   /* (no menu up: every fourth frame) */   /* (once a frame, the menus' too: the renderer runs under them) */
+ 	uc_lua_exec(c);
+ }
+ /* ---- Uncharted's menus by the pad and the keyboard (ui/menunav.h). Its menus are touch only: no button moves through
+@@ -765,7 +765,7 @@ static void uc_menu_scan(void) {
+ 		if (t->drop || (others && t->kind == MENU_SCREEN)) continue;
+ 		out[m++] = (MenuItem){ t->x, t->y, t->ww, t->hh, t->w, t->kind };
+ 	}
+-	window_menu_items(out, m);
++	window_menu_items(out, m); uc_menu_n = m;
+ 	if (uc_touch_on()) {   /* (RECOMP_UC_TOUCH_TRACE) the menu as it changes */
+ 		static uint32_t sig; uint32_t s = (uint32_t)m * 2654435761u;
+ 		for (int k = 0; k < m; k++) s = s * 31 + out[k].id + (uint32_t)out[k].x * 7 + (uint32_t)out[k].y;
+@@ -1393,3 +1393,5 @@ void recomp_ihook_uc_look_velocity(Cpu *c, int reg) {
+ 	}
+ 	uc_mx = uc_my = 0; uc_age = 0;
+ }
++
++/* p13 */
+diff --git a/src/gfx/display.c b/src/gfx/display.c
+index 5fb6ea5..fb02909 100644
+--- a/src/gfx/display.c
++++ b/src/gfx/display.c
+@@ -736,6 +736,9 @@ static void read_wait(uint64_t *last) {
+ 	static int nowait = -1; if (nowait < 0) nowait = getenv("RECOMP_READ_NOWAIT") != 0;
+ 	if (nowait) return;
+ 	uint64_t now = vb_now();
++#ifdef __SWITCH__
++	if (*last && *last < now) { *last = now - *last > 4 ? now - 3 : *last + 1; return; }
++#endif
+ 	if (*last == now) { vb_wait_until(now + 1, 0); now = vb_now(); }   /* count 0: paces the thread, doesn't advance the fixed clock (a polling pad thread made guest time run 8x fast) */
+ 	*last = now;
+ }
+diff --git a/src/gfx/gfx.h b/src/gfx/gfx.h
+index 78cc830..460fb6d 100644
+--- a/src/gfx/gfx.h
++++ b/src/gfx/gfx.h
+@@ -202,6 +202,10 @@ static inline void gfx_prim_tri(uint32_t prim, uint32_t t, uint32_t pos[3]) {
+ 
+ void gfx_begin_scene(const GfxTarget *t);
+ void gfx_draw(const GfxDraw *d);
++/* a kick's words, written once the draws queued before it are done (gfx_dispatch.c's drawing thread): addresses and values, the vertex phase's n, then the fragment phase's nf */
++typedef struct { uint32_t n, nf, addr[36], val[36]; } GfxKick;
++void gfx_kick(const GfxKick *k); void gpu_kick_run(const GfxKick *k);   /* queue it; gpu.c: do it */
++void gfx_drain(void); void gfx_flip_wait(void); void gfx_queue_report(void);
+ void gfx_end_scene(void);
+ void gfx_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format);
+ void gfx_frame_queued(void);   /* sceGxmDisplayQueueAddEntry, on the game's thread: its frame is done (the motion vectors' frame boundary) */
+diff --git a/src/gfx/gfx_dispatch.c b/src/gfx/gfx_dispatch.c
+index f850eb2..933df28 100644
+--- a/src/gfx/gfx_dispatch.c
++++ b/src/gfx/gfx_dispatch.c
+@@ -34,9 +34,114 @@ static void gfx_lock_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(
+ __thread int gfx_host_depth;   /* inside the lock below: guest memory this thread touches now is the graphics code's own access (gfx_gpu.c's read watch) */
+ int waitstats_on(void); uint64_t waitstats_now(void); void waitstats_begin(uint64_t t0); void waitstats_lock(uint64_t t0); void waitstats_held(uint64_t t0);
+ static __thread uint64_t gfx_hold_t0; static __thread int gfx_hold_depth;   /* (RECOMP_WAIT_STATS: this thread's outermost hold of the lock) */   /* (debug/waitstats.c: RECOMP_WAIT_STATS, the time threads queue for this lock) */
++/* ---- the drawing thread (RECOMP_GFX_THREAD, on by default here; 0: every call runs on its caller, as before).
++ * The game's thread only copies each BeginScene, draw, EndScene and kick into a ring; one worker makes the calls, in
++ * that order. The console's GPU reads a draw's memory after EndScene too, and says it is done through the words a kick
++ * lists: those go through the ring behind the scene's draws, so a game (and libgxm's own rings) reuses memory only once
++ * the worker has read it. Every other entry point waits for what was queued before it (gfx_drain), and the display
++ * queue's flip for its own frame's (gfx_flip_wait). */
++enum { GQ_BEGIN, GQ_DRAW, GQ_END, GQ_KICK };
++typedef struct { int kind; union { GfxTarget t; GfxDraw d; GfxKick k; } u; } GqItem;
++#define GQ_N 1024u
++static GqItem *gq; static uint64_t gq_head, gq_tail, gq_want = UINT64_MAX; static int gq_asleep;   /* items queued, items done, the lowest count someone waits for */
++static pthread_mutex_t gq_prod = PTHREAD_MUTEX_INITIALIZER, gq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t gq_work = PTHREAD_COND_INITIALIZER, gq_done = PTHREAD_COND_INITIALIZER;
++static int gfx_lock_want; static void gfx_lock_take(void); static void gfx_lock_give(void);   /* threads waiting for the renderer's lock */
++extern __thread int nxp_thread;   /* (SDL's Vulkan side: the per-draw GPU timings follow this thread) */
++static __thread int gq_self;   /* this thread is the worker */
++static uint64_t gq_n[4], gq_waits, gq_wait_us, gq_full;   /* for the log */
++static void begin_now(const GfxTarget *t); static void draw_now(const GfxDraw *d); static void end_now(void);
++static void *gq_main(void *arg) {
++	(void)arg; gq_self = 1; nxp_thread = 1; pthread_setname_np(pthread_self(), "gfx draw"); int held = 0;
++	for (uint64_t at = 0;; at++) {
++		for (int spin = 0; __atomic_load_n(&gq_head, __ATOMIC_ACQUIRE) == at; spin++) {
++			if (held) { held = 0; gfx_lock_give(); }
++			if (spin < 200) { __asm__ volatile("" ::: "memory"); continue; }
++			pthread_mutex_lock(&gq_m);
++			__atomic_store_n(&gq_asleep, 1, __ATOMIC_SEQ_CST);
++			while (__atomic_load_n(&gq_head, __ATOMIC_SEQ_CST) == at) pthread_cond_wait(&gq_work, &gq_m);
++			__atomic_store_n(&gq_asleep, 0, __ATOMIC_SEQ_CST);
++			pthread_mutex_unlock(&gq_m);
++		}
++		GqItem *i = &gq[at % GQ_N];
++		if (i->kind == GQ_KICK || __atomic_load_n(&gfx_lock_want, __ATOMIC_RELAXED)) { if (held) { held = 0; gfx_lock_give(); } }
++		if (i->kind != GQ_KICK && !held) { held = 1; gfx_lock_take(); }
++		switch (i->kind) {
++		case GQ_BEGIN: begin_now(&i->u.t); break;
++		case GQ_DRAW: draw_now(&i->u.d); break;
++		case GQ_END: end_now(); break;
++		case GQ_KICK: gpu_kick_run(&i->u.k); break;
++		}
++		__atomic_store_n(&gq_tail, at + 1, __ATOMIC_SEQ_CST);
++		if (at + 1 >= __atomic_load_n(&gq_want, __ATOMIC_SEQ_CST)) {
++			pthread_mutex_lock(&gq_m); __atomic_store_n(&gq_want, UINT64_MAX, __ATOMIC_SEQ_CST); pthread_cond_broadcast(&gq_done); pthread_mutex_unlock(&gq_m);
++		}
++	}
++	return 0;
++}
++static int gpu_backend(void);
++static int gq_state = -1; static pthread_once_t gq_once = PTHREAD_ONCE_INIT;
++static void gq_init(void) {
++	const char *e = getenv("RECOMP_GFX_THREAD"); int on = e && *e ? atoi(e) != 0 : 1; pthread_t t;
++	if (on && !gpu_backend()) on = 0;
++	if (on) { gq = calloc(GQ_N, sizeof *gq); on = gq && !pthread_create(&t, 0, gq_main, 0); if (on) pthread_detach(t); }
++	fprintf(stderr, "    gfx: drawing on %s\n", on ? "its own thread" : "the game's thread");
++	__atomic_store_n(&gq_state, on, __ATOMIC_RELEASE);
++}
++static int gq_on(void) { int s = __atomic_load_n(&gq_state, __ATOMIC_ACQUIRE); if (s >= 0) return s; pthread_once(&gq_once, gq_init); return gq_state; }
++static void gq_wake(void) {
++	if (!__atomic_load_n(&gq_asleep, __ATOMIC_SEQ_CST)) return;
++	pthread_mutex_lock(&gq_m); pthread_cond_signal(&gq_work); pthread_mutex_unlock(&gq_m);
++}
++static void gq_wait(uint64_t upto) {   /* until that many items are done */
++	if (__atomic_load_n(&gq_tail, __ATOMIC_ACQUIRE) >= upto) return;
++	const uint64_t t0 = now_us();
++	gq_wake();
++	pthread_mutex_lock(&gq_m);
++	for (;;) {
++		if (upto < __atomic_load_n(&gq_want, __ATOMIC_SEQ_CST)) __atomic_store_n(&gq_want, upto, __ATOMIC_SEQ_CST);   /* (the worker looks at it after each item, this looks at the count after setting it: one of the two sees the other) */
++		if (__atomic_load_n(&gq_tail, __ATOMIC_SEQ_CST) >= upto) break;
++		pthread_cond_wait(&gq_done, &gq_m);
++	}
++	gq_waits++; gq_wait_us += now_us() - t0;
++	pthread_mutex_unlock(&gq_m);
++}
++static GqItem *gq_slot(int kind) {   /* the next free item, the producers' lock held until gq_push */
++	pthread_mutex_lock(&gq_prod);
++	const uint64_t h = gq_head;
++	if (h - __atomic_load_n(&gq_tail, __ATOMIC_ACQUIRE) >= GQ_N) { gq_full++; gq_wait(h - GQ_N + GQ_N / 4); }
++	GqItem *i = &gq[h % GQ_N]; i->kind = kind; gq_n[kind]++;
++	return i;
++}
++static void gq_push(int wake) {
++	const uint64_t h = gq_head + 1;
++	__atomic_store_n(&gq_head, h, __ATOMIC_SEQ_CST);
++	if (wake || h - __atomic_load_n(&gq_tail, __ATOMIC_RELAXED) >= 8) gq_wake();
++	pthread_mutex_unlock(&gq_prod);
++}
++static int gq_mine(void) { return !gq_self && !gfx_host_depth && gq_on(); }   /* a call from outside the renderer (not the worker's own, nor one made inside another entry point with the lock held) */
++/* everything queued so far drawn */
++void gfx_drain(void) { if (gq_mine()) gq_wait(__atomic_load_n(&gq_head, __ATOMIC_ACQUIRE)); }
++/* the display queue: each entry's place in the ring as it is added, taken by its flip */
++static uint64_t gq_flip[64], gq_added, gq_flipped;
++static void gq_flip_added(void) { if (!gq_mine()) return; const uint64_t n = __atomic_load_n(&gq_added, __ATOMIC_RELAXED); gq_flip[n % 64] = __atomic_load_n(&gq_head, __ATOMIC_ACQUIRE); __atomic_store_n(&gq_added, n + 1, __ATOMIC_RELEASE); }
++void gfx_flip_wait(void) {
++	if (!gq_mine()) return;
++	const uint64_t n = gq_flipped++, added = __atomic_load_n(&gq_added, __ATOMIC_ACQUIRE);
++	if (n < added && added - n < 64) gq_wait(gq_flip[n % 64]); else { static int said; if (said++ < 8) fprintf(stderr, "    gfx: flip %llu of %llu queued\n", (unsigned long long)n, (unsigned long long)added); gq_flipped = added; gfx_drain(); }
++}
++void gfx_kick(const GfxKick *k) {
++	if (!gq_mine()) { gpu_kick_run(k); return; }
++	gq_slot(GQ_KICK)->u.k = *k; gq_push(1);
++}
++void gfx_queue_report(void) {
++	if (!gq) return;
++	fprintf(stderr, "    gfx thread: %llu scenes, %llu draws, %llu kicks; %llu queued now; waited for it %llu times %.1f ms, ring full %llu\n", (unsigned long long)gq_n[GQ_BEGIN], (unsigned long long)gq_n[GQ_DRAW], (unsigned long long)gq_n[GQ_KICK],
++	        (unsigned long long)(gq_head - gq_tail), (unsigned long long)gq_waits, gq_wait_us / 1e3, (unsigned long long)gq_full);
++	gq_waits = gq_wait_us = 0;
++}
+ static void gfx_lock_take(void) {
+ 	pthread_once(&gfx_lock_once, gfx_lock_init);
+-	if (!waitstats_on()) { pthread_mutex_lock(&gfx_lock); return; }
++	if (!waitstats_on()) { if (pthread_mutex_trylock(&gfx_lock)) { __atomic_add_fetch(&gfx_lock_want, 1, __ATOMIC_RELAXED); pthread_mutex_lock(&gfx_lock); __atomic_sub_fetch(&gfx_lock_want, 1, __ATOMIC_RELAXED); } return; }
+ 	if (pthread_mutex_trylock(&gfx_lock)) { const uint64_t t0 = waitstats_now(); waitstats_begin(t0); pthread_mutex_lock(&gfx_lock); waitstats_lock(t0); }
+ 	if (!gfx_hold_depth++) gfx_hold_t0 = waitstats_now();
+ }
+@@ -141,6 +246,10 @@ static const GfxTarget *transient_depth(const GfxTarget *t, GfxTarget *out) {
+ 	return out;
+ }
+ void gfx_begin_scene(const GfxTarget *t) {
++	if (!gq_mine()) { begin_now(t); return; }
++	gq_slot(GQ_BEGIN)->u.t = *t; gq_push(0);
++}
++static void begin_now(const GfxTarget *t) {
+ 	int m = metrics_on(); uint64_t t0 = m ? now_us() : 0;
+ 	GfxTarget dims, tdepth;
+ 	LOCKED(gfxcap_scene(t); gfxcov_scene(t); t = scene_dims(t, &dims); t = transient_depth(t, &tdepth); scene_target = *t; if (gpu_backend()) gfx_gpu_begin_scene(t); else gfx_soft_begin_scene(t));
+@@ -171,21 +280,25 @@ static void point_draw_seen(const GfxDraw *d) {
+ 	extern void window_touch_gesture_hint(void); window_touch_gesture_hint();
+ }
+ void gfx_draw(const GfxDraw *d) {
++	if (!gq_mine()) { draw_now(d); return; }
++	gq_slot(GQ_DRAW)->u.d = *d; gq_push(0);
++}
++static void draw_now(const GfxDraw *d) {
+ 	int m = metrics_on(); uint64_t t0 = m ? now_us() : 0;
+ 	GfxDraw tmp;
+ 	if (gfx_prim_kind(d->prim) == GFX_PRIM_POINTS) point_draw_seen(d);
+ 	LOCKED(rc_on_draw(d); gfxcap_draw(d); gfxcov_draw(d); d = backend_draw(d, &tmp); if (gpu_backend()) gfx_gpu_draw(d); else gfx_soft_draw(d));
+ 	if (m) { metrics_add_render(now_us() - t0); metrics_add_draw(); }
+ }
+-void gfx_sync_to_guest(void) { LOCKED(if (gpu_backend()) gfx_gpu_sync_all()); }
+-void gfx_guest_writing(uint32_t addr, uint32_t len) { LOCKED(if (gpu_backend()) gfx_gpu_guest_writing(addr, len)); }   /* a CPU write into guest memory: before and after (the software path reads memory directly: nothing to do) */
+-void gfx_guest_written(uint32_t addr, uint32_t len) { LOCKED(if (gpu_backend()) gfx_gpu_guest_written(addr, len)); }
++void gfx_sync_to_guest(void) { gfx_drain(); LOCKED(if (gpu_backend()) gfx_gpu_sync_all()); }
++void gfx_guest_writing(uint32_t addr, uint32_t len) { gfx_drain(); LOCKED(if (gpu_backend()) gfx_gpu_guest_writing(addr, len)); }   /* a CPU write into guest memory: before and after (the software path reads memory directly: nothing to do) */
++void gfx_guest_written(uint32_t addr, uint32_t len) { gfx_drain(); LOCKED(if (gpu_backend()) gfx_gpu_guest_written(addr, len)); }
+ void gfx_vis_write(uint32_t addr, uint32_t count) {   /* (inside a renderer entry point: the lock is recursive) */
+ 	static int log = -1; if (log < 0) log = getenv("RECOMP_LOG_VIS") != 0;   /* RECOMP_LOG_VIS=1: every visibility result written */
+ 	if (log) { static int n; if (n++ < 2000) fprintf(stderr, "    vis: %#x = %u\n", addr, count); }
+ 	gfx_guest_writing(addr, 4); WR32(addr, count); gfx_guest_written(addr, 4);
+ }
+-void gfx_guest_reading(uint32_t addr, uint32_t len) { LOCKED(if (gpu_backend()) gfx_gpu_guest_reading(addr, len)); }
++void gfx_guest_reading(uint32_t addr, uint32_t len) { gfx_drain(); LOCKED(if (gpu_backend()) gfx_gpu_guest_reading(addr, len)); }
+ /* a scene's notification held back until its visibility counts land (gfx_gpu.c gfx_gpu_vis_defer): the kick hands its
+  * fragment-phase writes here; the poller writes them once the GPU is done even if nothing on the game's side asks, and
+  * gfx_vis_settle (sceGpuSignalWait, gpu.c) waits for them when the game waits for its notification */
+@@ -202,13 +315,19 @@ int gfx_kick_defer(const uint32_t *addr, const uint32_t *val, int n) {
+ 	return r;
+ }
+ void gfx_vis_settle(void) { if (gfx_gpu_vis_deferred()) LOCKED(gfx_gpu_vis_flush(1)); }
+-int gfx_transfer_downscale(uint32_t src, uint32_t sw, uint32_t sh, uint32_t sstride, uint32_t dst, uint32_t dstride) { int r = 0; LOCKED(if (gpu_backend()) r = gfx_gpu_transfer_downscale(src, sw, sh, sstride, dst, dstride)); return r; }   /* a CPU read of guest memory a GPU target may hold newer: the download only */
++int gfx_transfer_downscale(uint32_t src, uint32_t sw, uint32_t sh, uint32_t sstride, uint32_t dst, uint32_t dstride) { int r = 0; gfx_drain(); LOCKED(if (gpu_backend()) r = gfx_gpu_transfer_downscale(src, sw, sh, sstride, dst, dstride)); return r; }   /* a CPU read of guest memory a GPU target may hold newer: the download only */
+ void gfx_end_scene(void) {
++	if (!gq_mine()) { end_now(); return; }
++	gq_slot(GQ_END); gq_push(1);
++}
++static void end_now(void) {
+ 	int m = metrics_on(); uint64_t t0 = m ? now_us() : 0;
+ 	LOCKED(rc_on_end_scene(); gfxcap_end_scene(); if (gpu_backend()) gfx_gpu_end_scene(); else gfx_soft_end_scene());
+ 	if (m) metrics_add_render(now_us() - t0);
+ }
+ void gfx_frame_queued(void) {   /* (the game's thread: under the lock, as its draws; only the motion vectors use it: RECOMP_MV, RECOMP_FSR) */
++	gq_flip_added();
++	if (gpu_backend() && gfx_gpu_mv_on()) gfx_drain();
+ 	if (gpu_backend() && gfx_gpu_mv_on()) LOCKED(gfx_gpu_frame_queued());
+ }
+ void gfx_shader_prep_tick(void) {   /* (the window's loop while the game is paused: gfx_gpu.c's shader prep) */
+@@ -238,6 +357,7 @@ static void present_scene_wait(uint32_t base) {
+ 	}
+ }
+ void gfx_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
++	if (!__atomic_load_n(&gq_added, __ATOMIC_ACQUIRE)) gfx_drain();   /* (a frame shown without the display queue) */
+ 	if (gpu_backend()) present_scene_wait(base);
+ 	if (gpu_backend() && readback_prewait()) {
+ 		void *due[16]; int n = 0;
+@@ -253,3 +373,5 @@ void gfx_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch,
+ 		else gfx_soft_present(base, width, height, pitch, format));
+ 	if (m) metrics_add_render(now_us() - t0);
+ }
++
++/* p10 */
+diff --git a/src/gfx/gfx_gpu.c b/src/gfx/gfx_gpu.c
+index 2bdcfc1..1a49bb7 100644
+--- a/src/gfx/gfx_gpu.c
++++ b/src/gfx/gfx_gpu.c
+@@ -35,6 +35,9 @@
+ #include "usse.h"
+ #include "usse_spirv.h"
+ #include "guestwatch.h"
++#ifdef __aarch64__
++#include <arm_neon.h>
++#endif
+ #include "metrics.h"
+ #include "settings.h"
+ #include "ssao.h"
+@@ -113,6 +116,7 @@ static void batch_flush(const char *why);
+ static void build_wait(const int *pending);   /* (the build workers, below: batch_flush waits for the pipelines its draws were recorded with) */
+ static void vis_complete(int wait); static void vis_download(void); static int vis_pending(void); static int vis_pending_set(void);   /* (the visibility test, with gfx_gpu_draw) */
+ static SDL_GPUBuffer *qbuf; static SDL_GPUTransferBuffer *qzero;   /* its counters, and zeros to reset them from */
++static void vstat_room(void);
+ static int batch_flushing;   /* inside batch_flush: it must not run again from anything it calls (view_pipeline_for's eviction) */
+ /* the fences of the scene command buffers still in flight (every flush submits with one): a ring
+  * wrap waits for THESE, never for the whole device. SDL_WaitForGPUIdle froze Unit 13's armory
+@@ -123,6 +127,10 @@ static SDL_GPUDevice *gpu(void);
+ #define RING_FENCES 64
+ typedef struct { SDL_GPUFence *f; uint32_t vlo, vhi, ilo, ihi, wlo, whi; uint64_t vlap, ilap, wlap; } RingFence;   /* the words [lo, hi) of each ring its draws' records occupy, and in which lap of that ring */
+ static RingFence ring_fences[RING_FENCES]; static int n_ring_fences;
++#define VSTAT_WORDS (12u << 20)   /* the vertex buffer's second part, after the ring: 48 MB of streams that don't change (vstat_get) */
++static uint32_t vs_pos, vs_lo = ~0u, vs_hi; static int vs_full;   /* words used; the words the next batch's copy pass takes up; no room left */
++static uint32_t n_vs_hit, n_vs_new, n_vs_changed, n_vs_reset; static uint64_t n_vs_bytes, n_vr_bytes;
++static uint32_t rt_epoch = 1;   /* the target and depth tables' (rt_build): bumped when an entry is made or dropped, and at each scene */
+ static uint64_t vring_lap, iring_lap, wring_lap;   /* each ring's lap: bumped at its wrap */
+ static void ring_fence_add(SDL_GPUFence *f, uint32_t vlo, uint32_t vhi, uint32_t ilo, uint32_t ihi, uint32_t wlo, uint32_t whi) {
+ 	if (!f) return;
+@@ -607,6 +615,7 @@ static int predict_on(void) {   /* (Metal by default, where the shader library i
+ static int g_points_draw;   /* gfx_gpu_draw: this draw is SCE_GXM_PRIMITIVE_POINTS sprites (get_shader picks the point-sprite variants) */
+ static int g_motion_draw;   /* gfx_gpu_draw: get_shader wants a vertex program's motion variant (usse_spirv_set_motion; the motion pass, RECOMP_MV) */
+ static int g_fzero_draw;    /* gfx_gpu_draw: this draw's fragment program's framebuffer blend goes to the blend unit -- its usse_fragment_fb_blend class (get_shader picks that variant) */
++#define SHADOW_TAPS 4   /* (16 taps run the whole resolve 16 times: too much here) */
+ static int shadow_filter_want(void) {
+ 	extern int settings_int(const char *, int);
+ 	const char *e = getenv("RECOMP_SHADOW_FILTER"); int n = e ? atoi(e) : settings_int("shadow_filter", 1);
+@@ -715,6 +724,8 @@ static void *build_worker(void *arg) {
+ 	(void)arg;
+ #ifdef __APPLE__
+ 	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* below the game's threads; the Metal compiler service runs at the requester's QoS. Frame_3408 cold: as fast as the default class (8 workers 4.0 s, 6 workers 4.7 vs 4.9) */
++#elif defined(__SWITCH__)
++	extern void nx_background(void); nx_background();   /* (the fourth core, which the game does not use) */
+ #elif defined(__linux__)
+ 	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);   /* (the Vulkan driver compiles on this thread) */
+ #endif
+@@ -942,7 +953,7 @@ static uint32_t shader_bucket(uint32_t hash, uint32_t hash2, uint32_t layout_has
+ static ShaderEntry *shader_find(uint32_t hash, uint32_t hash2, int kind, uint32_t cube_mask, uint32_t snap_mask, uint32_t layout_hash, int pcf, int points, int fzero) {   /* pcf -1: the shadow filter setting's */
+ 	for (int i = shader_head[shader_bucket(hash, hash2, layout_hash)]; i; i = shaders[i - 1].hnext) { ShaderEntry *x = &shaders[i - 1];
+ 		if (x->hash == hash && x->hash2 == hash2 && x->kind == kind && x->cube_mask == cube_mask && x->snap_mask == snap_mask && x->layout_hash == layout_hash && x->points == points && x->fzero == fzero && x->motion == g_motion_draw
+-		    && x->pcf == (pcf >= 0 ? pcf : x->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0)) return x; }
++		    && x->pcf == (pcf >= 0 ? pcf : x->pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0)) return x; }
+ 	return 0;
+ }
+ /* prog translated into e (its key fields set): the job that builds it (shader_enqueue), 0 if the translation failed */
+@@ -999,7 +1010,7 @@ static ShaderEntry *get_shader(uint32_t addr, const UsseProgram *prog, const Uss
+                                const UsseVfLayout *vf, uint32_t layout_hash) {   /* vf/layout_hash: a vertex program's GPU-side fetch plan (vf_plan), null/0 for the CPU packer's records (and fragment programs) */
+ 	uint32_t hash = usse_program_hash(prog), hash2 = vprog && !canon_vary_on() ? usse_program_hash(vprog) : 0;
+ 	usse_spirv_key(prog, fl, sa_tex_unit, &kind, &cube_mask, &snap_mask);   /* (only what changes the module: one shader for the variants that don't) */
+-	int pcf_unit = kind >= 0 ? shadow_unit(addr, hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;   /* (fragment programs: kind is the target's) */
++	int pcf_unit = kind >= 0 ? shadow_unit(addr, hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0;   /* (fragment programs: kind is the target's) */
+ 	ShaderEntry *x = shader_find(hash, hash2, kind, cube_mask, snap_mask, layout_hash, pcf, g_points_draw, g_fzero_draw);
+ 	if (x) {
+ 		if (x->prebuilt) recipe_used_shader(x, addr, prog, vl, fl, sa_tex_unit, vf);
+@@ -1704,22 +1715,24 @@ static int rscale_x = 1;
+  * screen's texel density instead of three quarters of it. Every texel-addressed path takes the owner's scale (TargetEntry,
+  * DepthEntry and view TexEntry sx, sy): the target's texture, its scenes' viewport, scissor, framebuffer copy and depth
+  * surface, its views, uploads, downloads and readbacks, snap_fetch's block, the visibility counts' divisor. */
+-static struct { uint32_t w, h; float f; } tscale[8]; static int ntscale = -1;
++static struct { uint32_t w, h; float f, fy; } tscale[8]; static int ntscale = -1;
+ static void tscale_init(void) {
+ 	if (ntscale >= 0) return;
+ 	ntscale = 0; const char *e = getenv("RECOMP_TARGET_SCALE");
+ 	while (e && *e && ntscale < 8) {
+ 		unsigned w, h; float f; int used = 0;
+-		if (sscanf(e, "%ux%u:%f%n", &w, &h, &f, &used) == 3 && used > 0 && f >= 1.0f && f <= 4.0f) { tscale[ntscale].w = w; tscale[ntscale].h = h; tscale[ntscale].f = f; ntscale++; }
++		if (sscanf(e, "%ux%u:%f%n", &w, &h, &f, &used) == 3 && used > 0 && f >= 1.0f && f <= 4.0f) { tscale[ntscale].w = w; tscale[ntscale].h = h; tscale[ntscale].f = tscale[ntscale].fy = f; { float fy; int u2 = 0; if (sscanf(e + used, "x%f%n", &fy, &u2) == 1 && u2 > 0 && fy >= 1.0f && fy <= 4.0f) { tscale[ntscale].fy = fy; used += u2; } } ntscale++; }
+ 		else break;
+ 		e += used; if (*e == ',') e++;
+ 	}
+ }
++static int world_x2;   /* the setting as the last scene found it: off, no draw looks for scaled targets */
+ static void target_scale(uint32_t w, uint32_t h, uint8_t *sx, uint8_t *sy) {
+ 	tscale_init();
+ 	int x = rscale_x, y = rscale;
+-	if (ntscale > 0 && settings_int("full_res_world", 1)) for (int k = 0; k < ntscale; k++) if (tscale[k].w == w && tscale[k].h == h) {   /* (settings "full_res_world" 0: the game's own resolution; read at each scene: a change applies at once -- targets at the other scale are new entries, the old ones age out) */
+-		int a = (int)((float)rscale_x * tscale[k].f + 0.5f), b = (int)((float)rscale * tscale[k].f + 0.5f);
++	world_x2 = ntscale > 0 && settings_int("full_res_world", 0) != 0;
++	if (world_x2) for (int k = 0; k < ntscale; k++) if (tscale[k].w == w && tscale[k].h == h) {   /* (settings "full_res_world" 0: the game's own resolution; read at each scene: a change applies at once -- targets at the other scale are new entries, the old ones age out) */
++		int a = (int)((float)rscale_x * tscale[k].f + 0.5f), b = (int)((float)rscale * tscale[k].fy + 0.5f);
+ 		if (a > x) x = a; if (b > y) y = b; break;
+ 	}
+ 	*sx = (uint8_t)(x > 8 ? 8 : x); *sy = (uint8_t)(y > 8 ? 8 : y);   /* (8: a 2048-wide target within Metal's 16384 texels) */
+@@ -1867,6 +1880,7 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
+ 	}
+ 	memset(e, 0, sizeof *e); e->addr = t->data; e->width = t->stride; e->height = t->height; e->format = t->format; e->type = t->type; e->used = ++target_clock; e->sx = sx; e->sy = sy;
+ 	e->kind = target_kind(t->format);
++	rt_epoch++;
+ 	e->cpu_dirty = 1; e->gen = ++write_clock;   /* starts as whatever guest memory holds (an earlier frame's render, a CPU write) */
+ 	SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(e->kind),
+ 		.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+@@ -1890,6 +1904,12 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
+  * matter to them; the GPU texture is always R8G8B8A8, so this entry's own "width" -- really its
+  * stride, see get_target -- is both the GfxTarget stride and the decoded/encoded buffer's) */
+ static GfxTarget target_entry_as_gfx(const TargetEntry *e) { GfxTarget t = { e->addr, e->format, e->width, e->height, e->width, 0 }; t.type = e->type; return t; }
++/* each target's bytes [lo, hi) side by side: every texture of every draw walks them (target_view), every draw's buffers too */
++static struct { uint32_t lo, hi; } rt_range[MAXTARGET]; static uint32_t rt_built; static int rt_n;
++static void rt_build(void) {
++	for (rt_n = 0; rt_n < ntargets; rt_n++) { GfxTarget tg = target_entry_as_gfx(&targets[rt_n]); rt_range[rt_n].lo = tg.data; rt_range[rt_n].hi = tg.data + (uint32_t)gfx_target_bpp(&tg) * tg.width * tg.height; }
++	rt_built = rt_epoch;
++}
+ 
+ /* R11G11B10_UFLOAT's components: unsigned floats with a 5-bit exponent (bias 15) and 6 (R, G) or 5 (B)
+  * mantissa bits -- gfx_soft.c's to_small_float/small_float rules (round half up, 65504 saturates,
+@@ -3110,7 +3130,8 @@ void gfx_gpu_frame_queued(void) {
+ 	mv_frame_end(); mv_qframe++;
+ }
+ void gfx_gpu_begin_scene(const GfxTarget *t) {
+-	scene_open = 1; scene_thread = pthread_self();
++	scene_open = 1; scene_thread = pthread_self(); rt_epoch++;
++	{ extern uint64_t usse_check_tick; usse_check_tick = gpu_frame_no + 1; }
+ 	gfx_soft_use_interp();   /* the CPU fallback and check reference run the real shaders */
+ 	render_scale_init();
+ 	/* a requested render scale (F2) applies here, between scenes: present comes from the display
+@@ -3127,7 +3148,7 @@ void gfx_gpu_begin_scene(const GfxTarget *t) {
+ 		scene_soft = 1;   /* so gfx_gpu_end_scene ends it: left 0, the scene was never flushed and a RECOMP_REPLAY_DRAWS dump of it lacked every draw (gfxbisect.py's software side read 6.92% for Shovel Knight's 0.00) */
+ 		gfx_soft_begin_scene(t); return;
+ 	}
+-	batch_flush("scene begun without an end");   /* normally empty: gfx_gpu_end_scene flushed (targets and depth surfaces may be evicted below) */
++	batch_flush("scene begun without an end"); vstat_room();   /* normally empty: gfx_gpu_end_scene flushed (targets and depth surfaces may be evicted below) */
+ 	vis_complete(0);   /* visibility counters the GPU has finished: into guest memory */
+ 	scene_target = *t;
+ 	scene_hud = hud_scene(t->data); scene_disp_draws = 0;
+@@ -3628,6 +3649,19 @@ static const char *view_msl_variant(const ViewU *u) {
+ 	if (!str_replace1(buf, sizeof buf, "struct ViewU { uint off_bytes, tex_stride, tgt_stride, tex_bpp, tgt_bpp, mode, tgt_w, tgt_h; uint4 swz; uint scale, scale_y, ms_x, ms_y; };\n", decl)) return 0;
+ 	return buf;
+ }
++#ifdef __SWITCH__
++#include "view_baked.inc"
++static char *view_spv_variant(int from_depth, const ViewU *u) {
++	const uint32_t v[17] = { u->off_bytes, u->tex_stride, u->tgt_stride, u->tex_bpp, u->tgt_bpp, u->mode, u->tgt_w, u->tgt_h, u->swz[0], u->swz[1], u->swz[2], u->swz[3], u->scale, u->scale_y, u->ms_x, u->ms_y, from_depth != 0 };
++	if (u->mode >= 7 || !u->tex_bpp || !u->tgt_bpp || !u->tex_stride || !u->tgt_stride || !u->scale || !u->scale_y) return 0;
++	uint32_t *w = malloc(sizeof vk_view_baked); if (!w) return 0;
++	memcpy(w, vk_view_baked, sizeof vk_view_baked); int n = 0;
++	for (size_t i = 5; i < sizeof vk_view_baked / 4; i += w[i] >> 16) if ((w[i] & 0xffff) == 50 && w[i + 3] >> 8 == 0xA50000 && (w[i + 3] & 0xff) < 17) { w[i + 3] = v[w[i + 3] & 0xff]; n++; }
++	if (n != 17) { free(w); return 0; }
++	static int said; if (said++ < 40) fprintf(stderr, "    gpu: view baked: %ux%u off %u strides %u/%u bytes %u/%u mode %u depth %d fmt %u\n", u->tgt_w, u->tgt_h, u->off_bytes, u->tex_stride, u->tgt_stride, u->tex_bpp, u->tgt_bpp, u->mode, from_depth, u->vfmt);
++	return (char *)w;
++}
++#endif
+ static uint64_t view_variant_hash(int from_depth, const ViewU *u) {
+ 	uint64_t h = 1469598103934665603ULL;   /* FNV-1a over every field view_msl_variant bakes, plus vfmt and from_depth (view_format/view_pipeline_general's key) */
+ 	uint32_t vals[14] = { (uint32_t)from_depth, (uint32_t)u->vfmt, u->mode, u->scale, u->off_bytes, u->tex_stride, u->tgt_stride, u->tex_bpp, u->tgt_bpp, u->tgt_w, u->tgt_h, u->scale_y, u->ms_x, u->ms_y };
+@@ -3648,6 +3682,9 @@ static void view_variant_build(ViewJob *j) {   /* on a build worker or the rende
+ 	SDL_GPUShaderCreateInfo ci = {0};
+ 	ci.code = (const Uint8 *)j->src; ci.code_size = strlen(j->src) + 1; ci.format = SDL_GPU_SHADERFORMAT_MSL;
+ 	ci.entrypoint = j->entry; ci.stage = SDL_GPU_SHADERSTAGE_FRAGMENT; ci.num_samplers = 1; ci.num_uniform_buffers = 0;
++#ifdef __SWITCH__
++	ci.code_size = sizeof vk_view_baked; ci.format = SDL_GPU_SHADERFORMAT_SPIRV; ci.entrypoint = "main";
++#endif
+ #ifdef RECOMP_MTL_ARCHIVE
+ 	/* this machine's archive: the variant's library when it has kept one (no compile at all), else the MSL, its library kept
+ 	 * by its first pipeline; and the pipeline archived. Cold, each was a compile on the OS's shared compiler, queued behind
+@@ -3702,22 +3739,37 @@ static void view_variant_build(ViewJob *j) {   /* on a build worker or the rende
+ static SDL_GPUGraphicsPipeline *view_pipeline_for(int from_depth, const ViewU *u, int *baked) {
+ 	*baked = 0;
+ 	SDL_GPUTextureFormat fmt = (SDL_GPUTextureFormat)u->vfmt;
+-	if (!view_fast_on() || !(SDL_GetGPUShaderFormats(gpu()) & SDL_GPU_SHADERFORMAT_MSL)) return view_pipeline_general(from_depth, fmt);   /* baked variants are MSL text: Vulkan takes the general pipeline */
++#ifdef __SWITCH__
++	if (!view_fast_on()) return view_pipeline_general(from_depth, fmt);
++#else
++	if (!view_fast_on() || !(SDL_GetGPUShaderFormats(gpu()) & SDL_GPU_SHADERFORMAT_MSL))
++#endif
++#ifndef __SWITCH__
++	return view_pipeline_general(from_depth, fmt);   /* baked variants are MSL text: Vulkan takes the general pipeline */
++#endif
+ 	uint64_t key = view_variant_hash(from_depth, u);
+ 	for (int i = 0; i < nview_variants; i++) if (view_variants[i].key == key) {
+ 		ViewVariant *v = &view_variants[i]; v->used = ++view_variant_clock;
+ 		if (__atomic_load_n(&v->pending, __ATOMIC_ACQUIRE) || !v->pipe) return view_pipeline_general(from_depth, fmt);   /* building, or its build failed */
+ 		*baked = 1; return v->pipe;
+ 	}
++#ifdef __SWITCH__
++	SDL_GPUShader *vsh = view_vertex_shader(); if (!vsh) return view_pipeline_general(from_depth, fmt);
++	char *src = view_spv_variant(from_depth, u); if (!src) return view_pipeline_general(from_depth, fmt);
++#else
+ 	const char *src = view_msl_variant(u);
+ 	if (!src) return view_pipeline_general(from_depth, fmt);
+ 	SDL_GPUShader *vsh = view_vertex_shader();
+ 	if (!vsh) return view_pipeline_general(from_depth, fmt);
++#endif
+ 	ViewVariant *slot = 0;
+ 	static int cap = -1; if (cap < 0) { const char *e = getenv("RECOMP_GPU_VIEW_VARIANTS"); cap = e && atoi(e) > 0 && atoi(e) < MAXVIEWVARIANT ? atoi(e) : MAXVIEWVARIANT; }   /* (a smaller cache to test the eviction paths) */
+ 	if (nview_variants < cap) slot = &view_variants[nview_variants++];
+ 	else {
+ 		for (int i = 0; i < nview_variants; i++) if (!__atomic_load_n(&view_variants[i].pending, __ATOMIC_ACQUIRE) && (!slot || view_variants[i].used < slot->used)) slot = &view_variants[i];
++#ifdef __SWITCH__
++		if (!slot || nview_released == MAXVIEWVARIANT) free(src);
++#endif
+ 		if (!slot || nview_released == MAXVIEWVARIANT) return view_pipeline_general(from_depth, fmt);   /* (every slot building, or the release list full: next time) */
+ 		view_released[nview_released].fs = slot->fs; view_released[nview_released].pipe = slot->pipe; nview_released++;
+ 		slot->fs = 0; slot->pipe = 0;
+@@ -3725,12 +3777,16 @@ static SDL_GPUGraphicsPipeline *view_pipeline_for(int from_depth, const ViewU *u
+ 	}
+ 	slot->key = key; slot->used = ++view_variant_clock; slot->fs = 0; slot->pipe = 0;
+ 	ViewJob vj = { slot, 0, from_depth ? "main0_view_depth" : "main0_view", vsh, (int)fmt, us_now() };
++#ifdef __SWITCH__
++	vj.src = src;
++#else
+ 	{	/* RECOMP_GPU_VIEW_COLD=1 (measurement): a unique comment on each variant's text, so Metal's shader cache never has it -- every build a cold compile */
+ 		static int cold = -1; if (cold < 0) cold = getenv("RECOMP_GPU_VIEW_COLD") != 0;
+ 		static unsigned nonce; size_t n = strlen(src) + 64; vj.src = malloc(n);
+ 		if (!vj.src) return view_pipeline_general(from_depth, fmt);
+ 		if (cold) snprintf(vj.src, n, "// cold %u %llu\n%s", ++nonce, (unsigned long long)us_now(), src); else memcpy(vj.src, src, strlen(src) + 1);
+ 	}
++#endif
+ 	if (gpu_async()) {
+ 		BuildJob bj; memset(&bj, 0, sizeof bj); bj.is_pipe = 2; bj.vj = vj;
+ 		__atomic_store_n(&slot->pending, 1, __ATOMIC_RELEASE);
+@@ -3898,10 +3954,9 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
+ 	uint32_t span = tex_span(tex), xhi = tex->data + (span ? span : 4u * tex->width * tex->height);   /* the bytes it reads (a generous 16 a texel, as before, reached past small textures into the next target) */
+ 	TargetEntry *best = 0; DepthEntry *dbest = 0;
+ 	for (int ti = 0; ti < ntargets; ti++) {   /* the newest target holding the texture's first texel */
++		if (rt_built != rt_epoch) rt_build();
++		if (tex->data < rt_range[ti].lo || tex->data >= rt_range[ti].hi) continue;
+ 		TargetEntry *te2 = &targets[ti]; if (!te2->color) continue;
+-		GfxTarget tg = target_entry_as_gfx(te2);
+-		uint32_t thi = te2->addr + (uint32_t)gfx_target_bpp(&tg) * te2->width * te2->height;
+-		if (tex->data < te2->addr || tex->data >= thi) continue;
+ 		if (!best || te2->gen > best->gen) best = te2;
+ 		te2->sampled = 1;
+ 	}
+@@ -4071,6 +4126,7 @@ static void bind_unit(const GfxTexture *tex, int unit, SDL_GPUTextureSamplerBind
+ typedef struct {
+ 	PipeEntry *pipe; uint8_t stencil_ref; int indexed, nsbuf, ntsb;
+ 	SDL_GPUViewport vp; SDL_Rect sc;
++	uint32_t vprog, fprog;
+ 	uint32_t vring_off, vbytes, iring_off, nidx, first_vertex;   /* this draw's region of each ring (bytes) */
+ 	uint32_t ibytes; int isize;   /* its index ring region's size (a multiple of 4) and the index element size (2 or 4; the GPU-side fetch draws the game's 16-bit indices as they are) */
+ 	int wring;   /* binds the LDST window ring as storage buffer 1 (its windows: placed when the draw is recorded) */
+@@ -4366,6 +4422,7 @@ static void batch_flush(const char *why) {
+ 	batch_flushing = 1; batch_flush_body(why); batch_flushing = 0;
+ 	if (nview_released) view_released_free();   /* evicted view variants: nothing unsubmitted binds them now */
+ }
++extern __thread uint64_t nxp_tag;   /* (SDL's Vulkan side: the next draw's programs, for its GPU timing) */
+ static void batch_flush_body(const char *why) {
+ 	fetch_join();
+ 	if (!batch.n && !batch.nev) return;   /* (events alone -- a scene whose views were built but whose draws never reached the GPU -- still go: their consumer may be a later scene) */
+@@ -4384,11 +4441,13 @@ static void batch_flush_body(const char *why) {
+ 	if (batch.n) {   /* the rings: the batch's draws took consecutive regions (a wrap flushes first), so one upload each covers them all -- alignment gaps between records included, harmless */
+ 		for (int i = 0; i < batch.n; i++) {
+ 			BatchDraw *b = &batch.d[i];
+-			if (b->vring_off < vlo) vlo = b->vring_off; if (b->vring_off + b->vbytes > vhi) vhi = b->vring_off + b->vbytes;
++			if (b->vbytes) { if (b->vring_off < vlo) vlo = b->vring_off; if (b->vring_off + b->vbytes > vhi) vhi = b->vring_off + b->vbytes; }
+ 			if (b->indexed) { if (b->iring_off < ilo) ilo = b->iring_off; if (b->iring_off + b->ibytes > ihi) ihi = b->iring_off + b->ibytes; }
+ 		}
++		if (vlo > vhi) vlo = vhi = 0;   /* (every stream of the batch in the unchanging part) */
+ 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+-		{ SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = vlo }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = vlo, .size = vhi - vlo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its own region of the ring: nothing else in flight touches it */
++		if (vs_hi > vs_lo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = 4 * (VRING_WORDS + vs_lo) }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = 4 * (VRING_WORDS + vs_lo), .size = 4 * (vs_hi - vs_lo) }; SDL_UploadToGPUBuffer(cp, &s, &r, false); vs_lo = ~0u; vs_hi = 0; }
++		if (vhi > vlo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = vlo }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = vlo, .size = vhi - vlo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its own region of the ring: nothing else in flight touches it */
+ 		if (ihi > ilo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = iring_xfer, .offset = ilo }; SDL_GPUBufferRegion r = { .buffer = iring, .offset = ilo, .size = ihi - ilo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }
+ 		if (bw_hi > bw_lo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = wring_xfer, .offset = 4 * bw_lo }; SDL_GPUBufferRegion r = { .buffer = wring, .offset = 4 * bw_lo, .size = 4 * (bw_hi - bw_lo) }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* the windows this batch placed (a wrap flushes first: one region) */
+ 		if (batch.nq) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = qzero, .offset = 0 }; SDL_GPUBufferRegion r = { .buffer = qbuf, .offset = 0, .size = 4u * (uint32_t)batch.nq }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its visibility counters from 0 */
+@@ -4441,6 +4500,7 @@ static void batch_flush_body(const char *why) {
+ 				if (b->qslot >= 0) SDL_BindGPUFragmentStorageBuffers(rp, 0, &qbuf, 1);   /* a visibility query: its counters (the slot is in its uniforms) */
+ 				if (b->indexed) {
+ 					if (ibound != b->isize) { SDL_GPUBufferBinding ib = { .buffer = iring }; SDL_BindGPUIndexBuffer(rp, &ib, b->isize == 2 ? SDL_GPU_INDEXELEMENTSIZE_16BIT : SDL_GPU_INDEXELEMENTSIZE_32BIT); ibound = b->isize; }   /* the whole ring, rebound when the element size changes: each draw starts at its own first index */
++					nxp_tag = (uint64_t)b->vprog << 32 | b->fprog;
+ 					SDL_DrawGPUIndexedPrimitives(rp, b->nidx, 1, b->iring_off / (uint32_t)b->isize, (int32_t)b->first_vertex, 0);   /* gl_VertexIndex = index + first_vertex: this draw's records in the ring (the GPU-side fetch: the game's own index, first_vertex 0) */
+ 				} else SDL_DrawGPUPrimitives(rp, b->nidx, 1, b->first_vertex, 0);   /* gl_VertexIndex = first_vertex + i */
+ 				last = b;
+@@ -4632,10 +4692,10 @@ static void sync_draw_reads(const GfxDraw *d, int textures, const UsseProgram *f
+ 	for (int i = 0; i < d->nstream && i < 16; i++) if (d->stream[i]) a[n++] = d->stream[i];
+ 	if (textures) for (int u = 0; u < 16; u++) { if (d->tex[u].data) a[n++] = d->tex[u].data; if (d->vtex[u].data) a[n++] = d->vtex[u].data; }
+ 	TargetEntry *list[MAXTARGET]; int nl = 0;
++	if (rt_built != rt_epoch) rt_build();
+ 	for (int ti = 0; ti < ntargets; ti++) {
+ 		TargetEntry *te = &targets[ti]; if (!te->color || !te->gpu_dirty || te == scene_entry) continue;
+-		GfxTarget tg = target_entry_as_gfx(te);
+-		uint32_t lo = te->addr, hi = lo + (uint32_t)gfx_target_bpp(&tg) * te->width * te->height;
++		const uint32_t lo = rt_range[ti].lo, hi = rt_range[ti].hi;
+ 		for (int k = 0; k < n; k++) if (a[k] >= lo && a[k] < hi) { list[nl++] = te; break; }
+ 	}
+ 	for (int x = 1; x < nl; x++) for (int y = x; y > 0 && list[y - 1]->gen > list[y]->gen; y--) { TargetEntry *t = list[y]; list[y] = list[y - 1]; list[y - 1] = t; }
+@@ -4688,9 +4748,52 @@ typedef struct {
+ 	int gpu;                        /* 1: the streams go up raw, the shader fetches (vf/hash name its variant) */
+ 	UsseVfLayout vf; uint32_t hash;
+ 	uint32_t lo, hi, ntri, nidx;    /* the draw's index range and its triangles (3 indices each) */
+-	int nst; struct { int s; uint32_t src, bytes; } st[16];   /* the stream copies: guest address, byte count */
++	int nst; struct { int s; uint32_t src, bytes; uint32_t kept; } st[16];   /* the stream copies: guest address, byte count */
+ 	uint32_t words;                 /* ring words every copy takes together (each 4-byte aligned, one slack word after it) */
+ } VfPlan;
++/* ---- vertex streams that don't change (the level's meshes): the same bytes went through the ring every frame, 7 MB of
++ * them. A stream seen in several frames at the same address is copied once to the vertex buffer's second part, its guest
++ * pages watched (guestwatch.h, as the textures'); a write to them drops the copy, and a stream written again and again
++ * stays with the ring. RECOMP_GPU_NO_VSTAT=1: every stream through the ring */
++typedef struct { uint32_t src, bytes, off, wclock; uint64_t frame; uint8_t seen, kept, changes; } VStat;
++#define NVSTAT 8192
++static VStat vstat[NVSTAT]; static uint64_t vs_reset_frame; static int vs_budget; static uint64_t vs_budget_frame;
++static int vstat_get(uint32_t src, uint32_t bytes, uint32_t *woff) {
++	static int off = -1; if (off < 0) off = getenv("RECOMP_GPU_NO_VSTAT") != 0 || !gwatch_on();
++	if (off || bytes < 512) return 0;
++	const uint32_t h = (src >> 2) * 0x9E3779B1u ^ bytes * 0x85EBCA6Bu; VStat *e = 0, *slot = 0;
++	for (uint32_t i = 0; i < 8; i++) {
++		VStat *x = &vstat[((h >> 7) + i) & (NVSTAT - 1)];
++		if (x->src == src && x->bytes == bytes) { e = x; break; }
++		if (!x->kept && (!slot || x->frame < slot->frame)) slot = x;
++	}
++	if (!e) { if (slot && (!slot->bytes || slot->frame + 8 < gpu_frame_no)) *slot = (VStat){ .src = src, .bytes = bytes, .frame = gpu_frame_no, .seen = 1 }; return 0; }
++	if (e->kept) {
++		if (gwatch_unchanged(src, bytes, &e->wclock)) { e->frame = gpu_frame_no; *woff = e->off; n_vs_hit++; n_vs_bytes += bytes; return 1; }
++		e->kept = 0; e->seen = 0; if (e->changes < 255) e->changes++; n_vs_changed++;
++	}
++	if (e->changes > 2) { e->frame = gpu_frame_no; return 0; }
++	if (e->frame != gpu_frame_no) { e->seen = gpu_frame_no - e->frame < 4 ? e->seen + (e->seen < 255) : 1; e->frame = gpu_frame_no; }
++	if (e->seen < 6) return 0;
++	const uint32_t words = (bytes + 3) / 4 + 1;
++	if (vs_pos + words > VSTAT_WORDS) { vs_full = 1; return 0; }
++	if (vs_budget_frame != gpu_frame_no) { vs_budget_frame = gpu_frame_no; vs_budget = 48; }
++	if (vs_budget-- <= 0) return 0;
++	uint32_t *map = (uint32_t *)SDL_MapGPUTransferBuffer(gpu(), vring_xfer, false); if (!map) return 0;
++	e->wclock = gwatch_protect(src, bytes);   /* closed BEFORE the bytes are read: a write from here on gets a newer stamp */
++	memcpy(map + VRING_WORDS + vs_pos, G(src), bytes); SDL_UnmapGPUTransferBuffer(gpu(), vring_xfer);
++	e->off = VRING_WORDS + vs_pos; e->kept = 1; n_vs_new++;
++	if (vs_pos < vs_lo) vs_lo = vs_pos; vs_pos += words; if (vs_pos > vs_hi) vs_hi = vs_pos;
++	*woff = e->off; return 1;
++}
++/* no room left: the next scene starts the part over (at most every 10 s or so), once the GPU has taken every copy made so far */
++static void vstat_room(void) {
++	if (!vs_full || (vs_reset_frame && gpu_frame_no - vs_reset_frame < 300) || batch.n || batch.nev) return;
++	for (int i = 0; i < n_ring_fences; i++) { SDL_WaitForGPUFences(gpu(), true, &ring_fences[i].f, 1); SDL_ReleaseGPUFence(gpu(), ring_fences[i].f); }
++	n_ring_fences = 0;
++	for (int i = 0; i < NVSTAT; i++) { vstat[i].kept = 0; vstat[i].seen = 0; }
++	vs_pos = 0; vs_lo = ~0u; vs_hi = 0; vs_full = 0; vs_reset_frame = gpu_frame_no; n_vs_reset++;
++}
+ static uint32_t hash32(const void *p, size_t n) { const uint8_t *b = p; uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } return h; }
+ static uint32_t attr_bytes(uint8_t fmt) { switch (fmt) { case 9: case 10: return 4; case 6: case 3: case 7: case 2: case 8: return 2; default: return 1; } }   /* gfx_soft.c's attr_byte_size */
+ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPlan *p) {
+@@ -4699,7 +4802,17 @@ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPla
+ 	if (g_points_draw) { p->ntri = 2 * n; p->nidx = 6 * n; }   /* (a point is two triangles: the CPU packer, each point's record six times) */
+ 	uint32_t lo = ~0u, hi = 0; const uint8_t *ib = G(d->indices);   /* the index range, both paths need it */
+ 	if (d->index_format) for (uint32_t i = 0; i < n; i++) { uint32_t ix; memcpy(&ix, ib + 4 * i, 4); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
+-	else for (uint32_t i = 0; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
++	else {
++		uint32_t i = 0;
++#ifdef __aarch64__
++		if (n >= 32) {
++			uint16x8_t mn = vdupq_n_u16(0xffff), mx = vdupq_n_u16(0), mn2 = mn, mx2 = mx;
++			for (; i + 16 <= n; i += 16) { const uint16x8_t a = vreinterpretq_u16_u8(vld1q_u8(ib + 2 * i)), b = vreinterpretq_u16_u8(vld1q_u8(ib + 2 * i + 16)); mn = vminq_u16(mn, a); mx = vmaxq_u16(mx, a); mn2 = vminq_u16(mn2, b); mx2 = vmaxq_u16(mx2, b); }
++			lo = vminvq_u16(vminq_u16(mn, mn2)); hi = vmaxvq_u16(vmaxq_u16(mx, mx2));
++		}
++#endif
++		for (; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
++	}
+ 	p->lo = lo; p->hi = hi;
+ 	if (cpu_vfetch() || !p->ntri || g_points_draw) return;
+ 	GfxVertexPacker pk; gfx_vertex_packer_init(&pk, d, vl, npa);
+@@ -4731,19 +4844,26 @@ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPla
+ 		total += bytes; p->words += (uint32_t)((bytes + 3) / 4) + 1;
+ 	}
+ 	if (total > VF_MAX_BYTES || hi - lo + 1 > 4u * p->nidx + 4096 || p->words > VRING_WORDS || p->nidx > IRING_WORDS) return;
+-	p->hash = hash32(vf, sizeof *vf) | 1;   /* (the struct was zeroed: its padding hashes alike) */
++	static struct { UsseVfLayout vf; uint32_t hash; } known[128];   /* (a byte at a time over the whole struct: remembered by vertex program) */
++	const uint32_t kn = (d->vprog >> 4 ^ d->vprog >> 12) % 128;
++	if (!known[kn].hash || memcmp(&known[kn].vf, vf, sizeof *vf)) { known[kn].vf = *vf; known[kn].hash = hash32(vf, sizeof *vf) | 1; }
++	p->hash = known[kn].hash;   /* (the struct was zeroed: its padding hashes alike) */
+ 	p->gpu = 1;
+ }
+ /* the LDST ring's recent windows, by guest address: a draw whose window holds the same 64 KB as one already placed in
+  * this lap of the ring reads that one (consecutive draws of one skinned mesh share their palette) -- a compare
+  * against a host copy instead of a copy into write-combined memory and its upload */
+ #define NLDSTWIN 32
+-typedef struct { uint32_t addr, off; uint64_t lap; uint8_t *host; } LdstWin;
++typedef struct { uint32_t addr, off; uint64_t lap, frame; uint8_t *host; } LdstWin;
+ static LdstWin ldst_win[NLDSTWIN]; static int ldst_win_next;
+ static uint32_t ldst_window_reuse(uint32_t addr) {
+ 	for (int i = 0; i < NLDSTWIN; i++) {
+ 		LdstWin *c = &ldst_win[i];
+-		if (c->host && c->addr == addr && c->lap == wring_lap && !memcmp(c->host, G(addr), USSE_LDST_WINDOW)) { n_ldst_reused++; return c->off; }
++		if (!c->host || c->addr != addr || c->lap != wring_lap) continue;
++		/* the 64 KB reach far past the draw's own palette, into what the game writes for its next ones: within a frame the
++		 * palette's own part is what matters (and the whole compare, a megabyte or more a frame, was 2 ms) */
++		if (memcmp(c->host, G(addr), c->frame == gpu_frame_no + 1 ? 4096 : USSE_LDST_WINDOW)) continue;
++		c->frame = gpu_frame_no + 1; n_ldst_reused++; return c->off;
+ 	}
+ 	return ~0u;
+ }
+@@ -4753,7 +4873,7 @@ static void ldst_window_placed(uint32_t addr, uint32_t off, uint32_t *dst) {
+ 	if (!c) { c = &ldst_win[ldst_win_next]; ldst_win_next = (ldst_win_next + 1) % NLDSTWIN; }
+ 	if (!c->host && !(c->host = malloc(USSE_LDST_WINDOW))) return;
+ 	memcpy(c->host, G(addr), USSE_LDST_WINDOW); memcpy(dst, c->host, USSE_LDST_WINDOW);
+-	c->addr = addr; c->off = off; c->lap = wring_lap; n_ldst_new++;
++	c->addr = addr; c->off = off; c->lap = wring_lap; c->frame = gpu_frame_no + 1; n_ldst_new++;
+ }
+ /* ---- the visibility test on the GPU (GfxDraw.vis_addr). SDL_GPU has no occlusion queries, so a draw with the test on is
+  * preceded by a query draw: the same geometry, the draw's own depth and stencil tests with every write off, and a fragment
+@@ -5131,7 +5251,7 @@ static void recipe_try(int i) {   /* built once its programs are registered (a f
+ 	uint32_t sa[256]; memset(sa, 0, sizeof sa); for (int k = 0; k < r->nsa; k++) sa[r->sa_idx[k]] = r->sa_unit[k];
+ 	usse_spirv_key(prog, fl, sa, &r->kind, &r->cube_mask, &r->snap_mask);   /* (get_shader's key) */
+ 	const uint32_t layout_hash = r->has_vf ? hash32(&r->vf, sizeof r->vf) | 1 : 0;   /* (vf_plan's) */
+-	const int pcf_unit = r->is_frag ? shadow_unit(b->addr, r->hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
++	const int pcf_unit = r->is_frag ? shadow_unit(b->addr, r->hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0;
+ 	ShaderEntry *e = shader_find(r->hash, r->hash2, r->kind, r->cube_mask, r->snap_mask, layout_hash, pcf, r->points, r->fzero);
+ 	if (e) rc.have++;
+ 	else if ((e = shader_new(b->addr, prog, r->hash, r->hash2, vl, fl, sa, r->kind, r->cube_mask, r->snap_mask, r->has_vf ? &r->vf : 0, layout_hash, pcf_unit, pcf, r->points, r->fzero, 1))) rc.built_sh++;
+@@ -5211,7 +5331,7 @@ static int warm_translate(int i, ShaderEntry *e, ShaderJob *sj) {   /* recipe i
+ 		memset(e, 0, sizeof *e);
+ 		e->addr = rc.scratch[0]; e->hash = r->hash; e->hash2 = r->hash2; e->kind = r->kind; e->cube_mask = r->cube_mask; e->snap_mask = r->snap_mask;
+ 		e->layout_hash = r->has_vf ? hash32(&r->vf, sizeof r->vf) | 1 : 0; e->points = r->points; e->fzero = r->fzero; e->prebuilt = 1;   /* (prebuilt: no hitch log) */
+-		e->pcf_unit = r->is_frag ? shadow_unit(rc.scratch[0], r->hash) : -1; e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
++		e->pcf_unit = r->is_frag ? shadow_unit(rc.scratch[0], r->hash) : -1; e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0;
+ 		uint32_t sa[256]; memset(sa, 0, sizeof sa); for (int k = 0; k < r->nsa; k++) sa[r->sa_idx[k]] = r->sa_unit[k];
+ 		const UsseFragLayout *fl = r->is_frag ? usse_fragment_layout(prog) : 0;
+ 		usse_spirv_key(prog, fl, sa, &e->kind, &e->cube_mask, &e->snap_mask);   /* (get_shader's key) */
+@@ -5335,7 +5455,7 @@ static void predict_warm(uint32_t hash) {   /* a program in the game's files: it
+ 		ShaderEntry *e = calloc(1, sizeof *e); ShaderJob sj;
+ 		if (!e) break;
+ 		e->addr = rc.scratch[0]; e->hash = hash; e->kind = kind; e->cube_mask = c; e->prebuilt = 1;   /* (prebuilt: no hitch log) */
+-		e->pcf_unit = shadow_unit(rc.scratch[0], hash); e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
++		e->pcf_unit = shadow_unit(rc.scratch[0], hash); e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0;
+ 		if (!shader_translate(e, prog, 0, fl, sa, 0, &sj)) { free(e); rc.p_fail++; continue; }
+ 		const int warm = *rc_slot(e->wkey ^ WTAG_S) != 0;
+ 		int need = !warm;   /* (or one of its predicted pipelines isn't warm) */
+@@ -5364,7 +5484,7 @@ static void predict_registered(uint32_t addr, uint32_t h) {
+ 	UsseDraw d; memset(&d, 0, sizeof d); usse_setup_registers(prog, &d, 0, 0);   /* (predict_warm's prediction) */
+ 	uint32_t sa[256]; for (int i = 0; i < 256; i++) sa[i] = d.sa_unit[i] ? d.sa_unit[i] - 1u : d.sa[i].u;
+ 	const uint32_t cube = usse_spirv_predict_cube(prog, fl, sa);
+-	const int pcf_unit = shadow_unit(addr, hash), pcf = pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
++	const int pcf_unit = shadow_unit(addr, hash), pcf = pcf_unit >= 0 && shadow_filter_want() ? SHADOW_TAPS : 0;
+ 	for (int k = 0; k < 3; k++) {
+ 		int kind = k; uint32_t c = cube; usse_spirv_key(prog, fl, sa, &kind, &c, 0);
+ 		if (kind != k) break;
+@@ -5654,7 +5774,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
+ 	/* render scale > 1: the units that read a GPU render target's bytes at another texel size,
+ 	 * point-sampled (usse_spirv.c's snap_fetch: their reads at the 1x pixel centre) */
+ 	uint32_t snap_mask = 0;
+-	if (any_scaled()) for (int i = 0; i < 16; i++) {
++	if (SCALED || world_x2) for (int i = 0; i < 16; i++) {
+ 		const GfxTexture *tx = &d->tex[i]; uint32_t tb;
+ 		if (!tx->data || (cube_mask >> i & 1) || tx->min_filter || tx->mag_filter || !(tb = (uint32_t)gfx_texture_bpp(tx))) continue;
+ 		for (int k = 0; k < ntargets; k++) {
+@@ -5774,14 +5894,15 @@ void gfx_gpu_draw(const GfxDraw *d) {
+ 	uint64_t tv0 = us_now();
+ 	uint32_t npa = (uint32_t)vs->pa_words, nverts, need_words;
+ 	if (!vring) {
+-		SDL_GPUBufferCreateInfo rci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = VRING_WORDS * 4 };
++		SDL_GPUBufferCreateInfo rci = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = (VRING_WORDS + VSTAT_WORDS) * 4 };
+ 		vring = SDL_CreateGPUBuffer(gpu(), &rci);
+-		SDL_GPUTransferBufferCreateInfo rxi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = VRING_WORDS * 4 };
++		SDL_GPUTransferBufferCreateInfo rxi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (VRING_WORDS + VSTAT_WORDS) * 4 };
+ 		vring_xfer = SDL_CreateGPUTransferBuffer(gpu(), &rxi);
+ 		if (!vring || !vring_xfer) { free(check_pre); soft_fallback(d, "no vertex ring"); return; }
+ 	}
+ 	uint32_t lo = plan.lo, hi = plan.hi, nuniq = hi - lo + 1, nidx = plan.nidx, nrec = 0;
+ 	int kind = gfx_prim_kind(d->prim), indexed, isize = 4;   /* isize: the index ring's element size for this draw */
++	if (plan.gpu) { for (int m = 0; m < plan.nst; m++) if (vstat_get(plan.st[m].src, plan.st[m].bytes, &plan.st[m].kept)) plan.words -= (plan.st[m].bytes + 3) / 4 + 1; else { plan.st[m].kept = 0; n_vr_bytes += plan.st[m].bytes; } }   /* (kept: its place in the unchanging part) */
+ 	if (plan.gpu) { indexed = 1; need_words = plan.words; if (!d->index_format && (kind == GFX_PRIM_TRIANGLES || kind == GFX_PRIM_EDGES)) isize = 2; }
+ 	else { indexed = !g_points_draw && nuniq <= nidx && nidx <= IRING_WORDS && !no_indexed(); nrec = indexed ? nuniq : nidx; need_words = nrec * npa; }
+ 	if (need_words > VRING_WORDS) { free(check_pre); soft_fallback(d, "draw larger than the vertex ring"); return; }
+@@ -5809,7 +5930,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
+ 	uint32_t iring_off = 0, vf_stream_w[16] = {0};   /* vf_stream_w: each stream copy's ring word offset (UsseDrawUniforms.stream) */
+ 	if (plan.gpu) {
+ 		uint32_t w = vring_pos;
+-		for (int m = 0; m < plan.nst; m++) { memcpy(vmap + (w - vring_pos), G(plan.st[m].src), plan.st[m].bytes); vf_stream_w[plan.st[m].s] = w; w += (plan.st[m].bytes + 3) / 4 + 1; }
++		for (int m = 0; m < plan.nst; m++) { if (plan.st[m].kept) { vf_stream_w[plan.st[m].s] = plan.st[m].kept; continue; } memcpy(vmap + (w - vring_pos), G(plan.st[m].src), plan.st[m].bytes); vf_stream_w[plan.st[m].s] = w; w += (plan.st[m].bytes + 3) / 4 + 1; }
+ 		uint32_t *imap = (uint32_t *)SDL_MapGPUTransferBuffer(gpu(), iring_xfer, false) + iring_pos;
+ 		if (kind == GFX_PRIM_TRIANGLES || kind == GFX_PRIM_EDGES) memcpy(imap, G(d->indices), (size_t)isize * nidx);
+ 		else { uint32_t *ip = imap; for (uint32_t t = 0; t < ntri; t++) { gfx_prim_tri(d->prim, t, pos); for (int k = 0; k < 3; k++) *ip++ = index_at(d, pos[k]); } }
+@@ -6016,6 +6137,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
+ 	b->vp = vp2; b->sc = (SDL_Rect){ sx0 * scene_sx, sy0 * scene_sy, (sx1 - sx0) * scene_sx, (sy1 - sy0) * scene_sy };
+ 	if (mv_jit_scene && !b->hud) { b->vp.x += mv_jx; b->vp.y += mv_jy; mv_jit_draws++; }   /* (M3 jitter: the motion pass draws with the same viewport, its depth test agrees) */
+ 	else if (!b->hud && composite_mesh(d, pipe)) { float jx, jy; mv_jitter(mv_qframe, &jx, &jy); b->vp.x += jx; b->vp.y += jy; mv_jit_draws++; }
++	b->vprog = d->vprog; b->fprog = d->fprog;
+ 	b->vring_off = vring_off; b->vbytes = vbytes; b->iring_off = iring_off; b->nidx = nverts; b->first_vertex = first_vertex; b->isize = isize; b->ibytes = 4 * iwords;
+ 	b->wring = nwin > 0;
+ 	memcpy(b->tsb, tsb, (size_t)ntsb * sizeof tsb[0]);
+@@ -6041,15 +6163,17 @@ void gfx_gpu_draw(const GfxDraw *d) {
+ 		memset(b->vu.win, 0, sizeof b->vu.win); memset(b->fu.win, 0, sizeof b->fu.win); memcpy(b->vu.win, win, (size_t)nwin * sizeof win[0]);
+ 		if (fs->nldst) memcpy(b->fu.win, ldst_win, (size_t)(fs->nldst < 8 ? fs->nldst : 8) * sizeof ldst_win[0]);   /* the fragment LDST targets (emit_ldst_target) */
+ 		b->fu.tex_srgb[0] = srgb_dec; b->fu.tex_srgb[1] = srgb_enc; b->fu.tex_srgb[2] = scaled_units;
++		static float tex_soft = -1.0f;
++		if (tex_soft < 0.0f) { const char *e = getenv("RECOMP_TEX_SOFT"); tex_soft = e ? (float)atof(e) : (float)settings_float("tex_soft", 0.6); if (!(tex_soft >= 0.0f && tex_soft <= 3.0f)) tex_soft = 0.0f; fprintf(stderr, "    gpu: texture softness: %.2f levels\n", (double)tex_soft); }
+ 		for (int u = 0; u < 16; u++) {   /* each unit's texture LOD bias (usse_spirv.c sample_lod) */
+-			b->fu.lod_bias[u] = d->tex[u].data ? GFX_TEX_LOD_BIAS(d->tex[u].format) : 0.0f;
++			b->fu.lod_bias[u] = d->tex[u].data ? GFX_TEX_LOD_BIAS(d->tex[u].format) + tex_soft : 0.0f;
+ 			b->vu.lod_bias[u] = d->vtex[u].data ? GFX_TEX_LOD_BIAS(d->vtex[u].format) : 0.0f;
+ 		}
+ 		b->vu.tex_srgb[0] = v_srgb_dec; b->vu.tex_srgb[1] = v_srgb_enc; b->vu.tex_srgb[2] = v_scaled;   /* the vertex stage's own units */ b->vu.tex_srgb[3] = b->fu.tex_srgb[3] = snap_scale(snap_mask);   /* snap_fetch: x | y << 16, the snapped target's scale */
+ 		/* the GPU-side fetch's lowest index and each stream copy's ring word offset (emit_vertex_fetch); zeros for the packer's records (cleared above) */
+ 		if (canon_vary_on()) { b->fu.vfetch[2] = usse_spirv_vary_ncomp(vl, 0); b->fu.vfetch[3] = usse_spirv_vary_ncomp(vl, 1); }   /* (the vertex program's component counts: canonical varyings) */
+ 		if (fs->pcf && d->tex[fs->pcf_unit].width && d->tex[fs->pcf_unit].height) {   /* filtered shadows: the grid step in UV (usse_spirv_set_pcf), in the shadow map's 1x texels */
+-			float texels = shadow_filter_want() >= 2 ? 2.0f : 1.0f, su = texels / d->tex[fs->pcf_unit].width, sv = texels / d->tex[fs->pcf_unit].height;
++			float texels = shadow_filter_want() >= 2 ? 2.0f : 1.4f, su = texels / d->tex[fs->pcf_unit].width, sv = texels / d->tex[fs->pcf_unit].height;
+ 			memcpy(&b->fu.vfetch[0], &su, 4); memcpy(&b->fu.vfetch[1], &sv, 4);
+ 		}
+ 		if (plan.gpu) { b->vu.vfetch[0] = lo; b->vu.vfetch[1] = (uint32_t)plan.nst;   /* (point sprites never fetch on the GPU: vf_plan) */ for (int m = 0; m < plan.nst; m++) { b->vu.stream[plan.st[m].s][0] = vf_stream_w[plan.st[m].s]; b->vu.stream[plan.st[m].s][1] = d->stride[plan.st[m].s]; } }
+@@ -6170,7 +6294,7 @@ void gfx_gpu_fence_stats_finish(void) {
+ static void apply_render_scale(int n) {
+ 	batch_flush("render scale change"); readbacks_complete(0, ~0u);
+ 	for (int i = 0; i < ntargets; i++) { TargetEntry *e = &targets[i]; if (e->gpu_dirty) { sync_why = "(render scale change)"; target_download_to_guest(e); } target_release(e); }
+-	ntargets = 0;
++	ntargets = 0; rt_epoch++;
+ 	target_release(&scratch_entry); memset(&scratch_entry, 0, sizeof scratch_entry);
+ 	for (int i = 0; i < MAXDEPTHG; i++) {
+ 		DepthEntry *d = &depthsg[i];
+@@ -6302,11 +6426,12 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
+ 	hud_note_present(base);
+ 	if (gpu()) { batch_flush("present"); readbacks_complete_at_present(); vis_complete(0); }   /* normally empty: the scene's end flushed; the CPU reads its readbacks from the next frame on */
+ 	if (gpu() && fence_stats_on()) fence_stats_present();
+-	if (stats) {
++	if (stats && gpu_frame_no % 64 == 0) {   /* (the counts are then 64 frames' together) */
+ 		fprintf(stderr, "    gpu stats: frame %llu: %u draws on the GPU (%llu indices), %u on the software path this frame, %u skipped (building), %u readbacks, tables %d shaders %d pipelines", (unsigned long long)gpu_frame_no, n_gpu_draws, (unsigned long long)n_gpu_indices, n_fallback, n_async_skips, n_readbacks, nshaders, npipelines); n_readbacks = 0; n_gpu_indices = 0; if (!hitch_log()) n_async_skips = 0;
+ 		for (int i = 0; i < n_fallback_why; i++) fprintf(stderr, "%s %u %s", i ? "," : ":", fallback_why[i].n, fallback_why[i].why);
+ 		fprintf(stderr, "\n    gpu time: %.1f ms = setup %.1f + vertex fetch %.1f (%u ring wraps) + shaders %.1f (%u built) + pipelines %.1f + vertex upload %.1f + texture binding %.1f (hash %.1f, upload %.1f [%u textures, %u as BC blocks], target sync %.1f, views %.1f) + scene target upload %.1f + pass %.1f + submit %.1f + other %.1f [map %.1f acquire %.1f]\n",
+ 		        t_total / 1e3, t_setup / 1e3, t_vfetch / 1e3, n_vring_wraps, t_shader / 1e3, n_shader_builds, t_pipe / 1e3, t_vbuf / 1e3, t_bind / 1e3, t_texhash / 1e3, t_texup / 1e3, n_tex_uploads, n_tex_bc, t_tsync / 1e3, t_view / 1e3, t_scene_sync / 1e3, t_pass / 1e3, t_submit / 1e3, ((double)t_total - (double)(t_setup + t_vfetch + t_shader + t_pipe + t_vbuf + t_bind + t_scene_sync + t_pass + t_submit)) / 1e3, t_map / 1e3, t_acq / 1e3);   /* signed: the syncs at present/guest-write time are outside t_total */
++		fprintf(stderr, "    gpu streams: %u kept ones used (%.1f MB), %.1f MB through the ring; %u new, %u written since, %.1f of %u MB, started over %u times\n", n_vs_hit, n_vs_bytes / 1048576.0, n_vr_bytes / 1048576.0, n_vs_new, n_vs_changed, vs_pos / 262144.0, VSTAT_WORDS / 262144u, n_vs_reset); n_vs_hit = n_vs_new = n_vs_changed = 0; n_vs_bytes = n_vr_bytes = 0;
+ 		{	uint32_t wf = 0, wm = 0, wp = 0; gwatch_stats(&wf, &wm, &wp);   /* change detection (get_texture): its time is the "hash" bucket above */
+ 			fprintf(stderr, "    gpu visibility: %u queries, %u SET tests answered visible unseen; %u notifications held for their counts (%u completed by the game's wait, %u by the poller)\n", n_vis_queries, n_vis_unknown, n_def, n_def_wait, n_def_poll);
+ 			n_vis_queries = n_vis_unknown = 0; n_def = n_def_wait = n_def_poll = 0;
+@@ -6409,3 +6534,9 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
+ 		}
+ 	}
+ }
++
++/* p10 */
++
++/* p11 */
++
++/* p12 */
+diff --git a/src/gfx/gpu.c b/src/gfx/gpu.c
+index f7b5ddc..5d55688 100644
+--- a/src/gfx/gpu.c
++++ b/src/gfx/gpu.c
+@@ -27,6 +27,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "hle.h"
++#include "gfx.h"
+ 
+ static int log_gpu(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_LOG_GPU"); v = e && *e == '1'; } return v; }
+ 
+@@ -238,6 +239,30 @@ static void kick_writes(uint32_t recs, uint32_t n) {
+ 	}
+ }
+ static void signal_bump(void) { __atomic_add_fetch(&signal_counter, 1, __ATOMIC_SEQ_CST); }
++static uint32_t kick_collect(GfxKick *k, uint32_t recs, uint32_t n) {   /* the records' addresses and values, read now: the bridge's package is the caller's */
++	uint32_t at = k->n + k->nf, n0 = at;
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t r = recs + 12 * i, ctl = RD32(r), cpu = meminfo_cpu(RD32(r + 8));
++		if (cpu && (ctl & 0xfffff) >= 0xf) { k->addr[at] = cpu + (ctl & 0xfffff) - 0xf; k->val[at++] = RD32(r + 4); }
++		else fprintf(stderr, "gpu kick: write record %#x %#x %#x not understood\n", ctl, RD32(r + 4), RD32(r + 8));
++	}
++	return at - n0;
++}
++void gpu_kick_run(const GfxKick *k) {
++	extern int gfx_kick_defer(const uint32_t *addr, const uint32_t *val, int n); extern void (*gfx_kick_done_hook)(void);
++	gfx_kick_done_hook = signal_bump;
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);   /* what the draws read, before the words that let the game reuse it */
++	for (uint32_t i = 0; i < k->n; i++) WR32(k->addr[i], k->val[i]);
++	/* the fragment phase's writes (the scene's notification) wait for its visibility counts when those are still on the GPU (gfx_dispatch.c gfx_kick_defer) */
++	if (!(k->nf && gfx_kick_defer(k->addr + k->n, k->val + k->n, (int)k->nf))) for (uint32_t i = k->n; i < k->n + k->nf; i++) WR32(k->addr[i], k->val[i]);
++	signal_bump();
++}
++static void kick(Bridge *b) {
++	uint32_t na = RD32(b->in + 0x104), nb = RD32(b->in + 0x108); GfxKick k; k.n = k.nf = 0;
++	k.n = kick_collect(&k, b->in + 0x140, na < 32 ? na : 32); k.nf = kick_collect(&k, b->in + 0x2c0, nb < 4 ? nb : 4);
++	gfx_kick(&k);
++}
++#if 0
+ static void kick(Bridge *b) {
+ 	uint32_t na = RD32(b->in + 0x104), nb = RD32(b->in + 0x108);
+ 	kick_writes(b->in + 0x140, na < 32 ? na : 32);
+@@ -254,6 +279,7 @@ static void kick(Bridge *b) {
+ 	if (!(ok && n && gfx_kick_defer(addr, val, n))) kick_writes(b->in + 0x2c0, nb);
+ 	signal_bump();
+ }
++#endif
+ 
+ /* 0x108f SUBMIT_TRANSFER (in 0x94): sceGxmTransferCopy/Downscale/Fill. The blit itself already
+  * happened at the GXM boundary (gxm_sony.c's observers, which see the typed surfaces this bridge
+@@ -261,10 +287,12 @@ static void kick(Bridge *b) {
+  * notification record { ctl, value, meminfo } kick_writes already knows how to apply, present only
+  * when in[0x90] is set (+0x84 the record, +0x90 the flag) */
+ static void transfer_submit(Bridge *b) {
++	gfx_drain();   /* (the blit itself waited for the draws before it) */
+ 	if (RD32(b->in + 0x90)) kick_writes(b->in + 0x84, 1);
+ 	__atomic_add_fetch(&signal_counter, 1, __ATOMIC_SEQ_CST);
+ }
+ 
++static int flip_async(void) { static int v = -1; if (v < 0) { const char *e = getenv("NX_FLIP_ASYNC"); v = !(e && *e == '0'); fprintf(stderr, "    gfx: the game %s for its frame's drawing\n", v ? "does not wait" : "waits"); } return v; }
+ static int bridge(Bridge *b) {
+ 	switch (b->id) {
+ 	case 0x1000: enum_devices(b); return 1;
+@@ -278,7 +306,7 @@ static int bridge(Bridge *b) {
+ 	case 0x100c: connect_services(b); return 1;
+ 	case 0x100d: return 1;                                /* DISCONNECT_SERVICES */
+ 	case 0x101d: map_memory(b); return 1;
+-	case 0x101e: remove_range(RD32(b->in + 4)); return 1;   /* UNMAP_MEMORY (_, device address, heap, _) */
++	case 0x101e: gfx_drain(); remove_range(RD32(b->in + 4)); return 1;   /* UNMAP_MEMORY (_, device address, heap, _) */
+ 	case 0x102a: get_misc_info(b); return 1;
+ 	case 0x104d: WR32(b->out + 4, handle()); return 1;   /* DISPLAY_CREATE: out { error, display handle } */
+ 	case 0x104e: return 1;                                /* DISPLAY_DESTROY */
+@@ -303,7 +331,7 @@ static int bridge(Bridge *b) {
+ 	case 0x1084: WR32(b->out + 4, handle()); return 1;   /* REGISTER_RENDER_CONTEXT (_, device cookie, descriptor): out { error, handle } */
+ 	case 0x1085: return 1;                                /* UNREGISTER_RENDER_CONTEXT */
+ 	case 0x1086: create_render_target(b); return 1;
+-	case 0x1087: destroy_render_target(b); return 1;
++	case 0x1087: gfx_drain(); destroy_render_target(b); return 1;
+ 	case 0x1089: render_target_memblock(b); return 1;
+ 	case 0x108b: render_target_info(b); return 1;
+ 	case 0x108c: kick(b); return 1;
+@@ -311,14 +339,14 @@ static int bridge(Bridge *b) {
+ 	 * (0x1057) until the GPU work the syncs guard is done, calls the game's display callback, then
+ 	 * releases it (0x1050). The host's GPU work is done when the scene ends, so every flip is complete
+ 	 * at once: status 0 (out { status, event flag, mask } all zero) */
+-	case 0x104f: return 1;   /* FLIP (_, display, sync handles[4], flags, count) */
+-	case 0x1057: return 1;   /* FLIP_STATUS (_, display): 0 = complete */
++	case 0x104f: if (!flip_async()) gfx_flip_wait(); return 1;   /* FLIP (_, display, sync handles[4], flags, count) */
++	case 0x1057: if (flip_async()) gfx_flip_wait(); return 1;   /* FLIP_STATUS (_, display): 0 = complete */
+ 	case 0x1050: return 1;   /* FLIP_RELEASE (_, display) */
+ 	case 0x108d: WR32(b->out + 4, handle()); return 1;   /* REGISTER_TRANSFER_CONTEXT: out { error, handle } */
+ 	case 0x108e: return 1;                                /* UNREGISTER_TRANSFER_CONTEXT */
+ 	case 0x108f: transfer_submit(b); return 1;
+ 	case 0x1090: return 1;                                /* TRANSFER_FINISH: the host's transfer work (gxm_sony.c) is already done */
+-	case 0x1093: return 1;                                /* WAIT_IDLE (sceGxmDestroyContext): the host's GPU work is already done */
++	case 0x1093: gfx_drain(); return 1;                                /* WAIT_IDLE (sceGxmDestroyContext): the host's GPU work is already done */
+ 	}
+ 	return 0;
+ }
+@@ -346,6 +374,7 @@ static void h_release(Cpu *c) { RET(0); }   /* PVRSRVRelease */
+ static void h_signal_wait(Cpu *c) {
+ 	extern void gfx_vis_settle(void); gfx_vis_settle();
+ 	extern void gxm_finish_poll(void); gxm_finish_poll();   /* (a Finish under way: its words checked again, gxm_sony.c) */
++	if (A0 && RD32(A0) == __atomic_load_n(&signal_counter, __ATOMIC_SEQ_CST)) gfx_drain();   /* (kicks still queued behind their draws: the sleep the console's kernel would do) */
+ 	if (A0) WR32(A0, __atomic_load_n(&signal_counter, __ATOMIC_SEQ_CST));
+ 	RET(0);
+ }
+@@ -355,3 +384,5 @@ const HleEntry hle_gpu[] = {
+ 	{"sceGpuSignalWait", h_signal_wait},
+ 	{0, 0},
+ };
++
++/* p13 */
+diff --git a/src/gfx/gpulock.c b/src/gfx/gpulock.c
+index a7993b8..702f04f 100644
+--- a/src/gfx/gpulock.c
++++ b/src/gfx/gpulock.c
+@@ -9,6 +9,11 @@
+ #include <sched.h>
+ #include <unistd.h>
+ 
++#ifdef __SWITCH__
++#define GPU_POLL_US 400
++#else
++#define GPU_POLL_US 100
++#endif
+ static pthread_mutex_t gpu_m = PTHREAD_MUTEX_INITIALIZER;
+ void gpu_lock(void) { pthread_mutex_lock(&gpu_m); }
+ void gpu_unlock(void) { pthread_mutex_unlock(&gpu_m); }
+@@ -26,7 +31,7 @@ bool gpu_wait_fences(SDL_GPUDevice *dev, bool wait_all, SDL_GPUFence *const *fen
+ 		for (Uint32 i = 0; i < n; i++) { int q = !fences[i] || SDL_QueryGPUFence(dev, fences[i]); done = wait_all ? done && q : done || q; }
+ 		gpu_unlock();
+ 		if (done || !n) return true;
+-		if (k < 16) sched_yield(); else usleep(100);
++		if (k < (GPU_POLL_US > 100 ? 2 : 16)) sched_yield(); else usleep(GPU_POLL_US);
+ 	}
+ }
+ /* a locked empty submit: its cleanup loop retires every command buffer the GPU has finished, so a
+diff --git a/src/gfx/guestwatch.c b/src/gfx/guestwatch.c
+index 47eba48..e7815e8 100644
+--- a/src/gfx/guestwatch.c
++++ b/src/gfx/guestwatch.c
+@@ -53,7 +53,12 @@ static int enabled, broken;
+ static void (*read_hook)(uint32_t addr);   /* gwatch_read_arm's: told of each access to a no-access page */
+ static uint32_t n_faults, n_marks, n_protects;
+ 
++#ifdef __SWITCH__
++extern void svcSleepThread(long long);
++static void lock(void) { for (int k = 0; __atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE); k++) if (k > 64) svcSleepThread(20000); }
++#else
+ static void lock(void) { while (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) while (__atomic_load_n(&lk, __ATOMIC_RELAXED)) ; }
++#endif
+ static void unlock(void) { __atomic_store_n(&lk, 0, __ATOMIC_RELEASE); }
+ static uint8_t *page_ptr(uint32_t p) { return recomp_mem + ((uint64_t)p << shift); }
+ /* pages [p0, p1] get the next clock value (lock held): each page's stamp lands before the clock
+diff --git a/src/gfx/gxm_sony.c b/src/gfx/gxm_sony.c
+index aa6cad8..b01eb90 100644
+--- a/src/gfx/gxm_sony.c
++++ b/src/gfx/gxm_sony.c
+@@ -812,7 +812,13 @@ static void o_transfer_fill(Cpu *c) {
+ 
+ /* sceGxmDisplayQueueAddEntry: the game's frame is done, on the thread that drew it (the flip itself lands later, on the
+  * display queue's thread: gfx_present) -- the motion vectors' frame boundary (gfx_gpu.c mv_frame_end) */
+-static void o_display_queue(Cpu *c) { (void)c; gfx_frame_queued(); }
++static void o_display_queue(Cpu *c) {
++	(void)c;
++#ifdef __aarch64__
++	{ static int said; if (!said) { said = 1; uint64_t f; __asm__ volatile("mrs %0, fpcr" : "=r"(f)); fprintf(stderr, "    fpcr on the game's thread: %#llx%s\n", (unsigned long long)f, (f >> 24 & 3) == 3 ? "" : " -- NOT flush-to-zero + default NaN: the game code needs both"); } }
++#endif
++	gfx_frame_queued();
++}
+ static const HleEntry observers[] = {
+ 	{"sceGxmFinish", o_finish}, {"sceGxmShaderPatcherRegisterProgram", o_register_program},
+ 	{"sceGxmDraw", o_draw}, {"sceGxmDrawInstanced", o_draw_instanced}, {"sceGxmDrawPrecomputed", o_draw_precomputed},
+diff --git a/src/gfx/usse.c b/src/gfx/usse.c
+index 5eb181d..7d0d1ad 100644
+--- a/src/gfx/usse.c
++++ b/src/gfx/usse.c
+@@ -665,6 +665,7 @@ struct UsseProgram {
+ 	UsseFragLayout fl;
+ 	uint32_t literal_addr, literal_words;   /* container 16's data, for the uniform-buffer-address table */
+ 	int8_t additive;   /* usse_fragment_fb_blend's answer + 1, once asked (0: not yet) */
++	uint64_t seen_tick; uint8_t *seen; uint32_t seen_n;   /* the bytes last hashed at addr, this entry's own */
+ 	struct UsseProgram *next, *hnext;   /* the address table's chain; the content table's chain (decoded entries only) */
+ };
+ typedef struct {
+@@ -1637,19 +1638,27 @@ static void decode_program(UsseProgram *p, uint32_t prog_addr, uint32_t hash, ui
+ 	p->literal_words = RD32(prog_addr + H_LITERAL_SIZE) / 4;
+ 	p->literal_addr = prog_addr + H_LITERAL_DATA_OFF + RD32(prog_addr + H_LITERAL_DATA_OFF);
+ }
++uint64_t usse_check_tick;   /* gfx_gpu.c's frame + 1 (0: every call compares) */
++static void prog_seen(UsseProgram *e, uint32_t size) {
++	e->seen_tick = usse_check_tick;
++	if (e->seen_n < size) { free(e->seen); e->seen = malloc(size); }
++	e->seen_n = e->seen ? size : 0; if (e->seen) memcpy(e->seen, G(e->addr), size);
++}
+ const UsseProgram *usse_get(uint32_t prog_addr) {
+-	uint32_t size, hash = prog_content_hash(prog_addr, &size);
+-	int h = (int)((prog_addr >> 4) % PROG_HASH_N), hc = (int)(hash % PROG_HASH_N);
++	int h = (int)((prog_addr >> 4) % PROG_HASH_N);
+ 	UsseProgram *e = 0;
+ 	for (UsseProgram *p = prog_table[h]; p; p = p->next) if (p->addr == prog_addr) { e = p; break; }
+-	if (e && e->hash == hash && e->size == size) return e;
++	if (e && usse_check_tick && e->seen_tick == usse_check_tick) return e;
++	if (e && e->seen_n && e->seen_n == e->size && !memcmp(e->seen, G(prog_addr), e->size)) { e->seen_tick = usse_check_tick; return e; }
++	uint32_t size, hash = prog_content_hash(prog_addr, &size); const int hc = (int)(hash % PROG_HASH_N);
++	if (e && e->hash == hash && e->size == size) { prog_seen(e, size); return e; }
+ 	if (!e) { e = calloc(1, sizeof *e); e->addr = prog_addr; e->next = prog_table[h]; prog_table[h] = e; }
+ 	for (UsseProgram *q = content_table[hc]; q; q = q->hnext) if (q->hash == hash && q->size == size && q != e) {   /* the same program decoded at another address: share the decode */
+-		UsseProgram *next = e->next; *e = *q; e->next = next; e->hnext = 0; e->addr = prog_addr;
++		UsseProgram *next = e->next; uint8_t *seen = e->seen; const uint32_t seen_n = e->seen_n; *e = *q; e->next = next; e->hnext = 0; e->addr = prog_addr; e->seen = seen; e->seen_n = seen_n; prog_seen(e, size);
+ 		e->literal_addr = prog_addr + H_LITERAL_DATA_OFF + RD32(prog_addr + H_LITERAL_DATA_OFF);
+ 		return e;
+ 	}
+-	UsseProgram *p = e; decode_program(p, prog_addr, hash, size);
++	UsseProgram *p = e; decode_program(p, prog_addr, hash, size); prog_seen(p, size);
+ 	p->hnext = content_table[hc]; content_table[hc] = p;
+ 	return p;
+ }
+@@ -1946,3 +1955,5 @@ void usse_debug_header(uint32_t prog_addr, void *out_FILE) {
+ 	        RD32(prog_addr + H_PRIM_INSTR_COUNT), sec_instr,
+ 	        RD32(prog_addr + H_TEMP_REGS1), (uint32_t)RD16(prog_addr + H_TEMP_REGS2), (uint32_t)RD16(prog_addr + H_PRIM_REGS), (uint32_t)RD16(prog_addr + H_SEC_REGS));
+ }
++
++/* p10 */
+diff --git a/src/gfx/usse_spirv.c b/src/gfx/usse_spirv.c
+index 94924e7..0fa037b 100644
+--- a/src/gfx/usse_spirv.c
++++ b/src/gfx/usse_spirv.c
+@@ -154,7 +154,11 @@ static void assert_ids(const char *where, uint32_t type, uint32_t a0, uint32_t a
+ static uint32_t result1(Spv *s, Buf *b, int op, uint32_t type, uint32_t a0) { assert_ids("result1", type, a0, 1, 1); uint32_t id = nid(s); INS(b, op, type, id, a0); return id; }
+ static uint32_t result2(Spv *s, Buf *b, int op, uint32_t type, uint32_t a0, uint32_t a1) { assert_ids("result2", type, a0, a1, 1); uint32_t id = nid(s); INS(b, op, type, id, a0, a1); return id; }
+ static uint32_t result3(Spv *s, Buf *b, int op, uint32_t type, uint32_t a0, uint32_t a1, uint32_t a2) { assert_ids("result3", type, a0, a1, a2); uint32_t id = nid(s); INS(b, op, type, id, a0, a1, a2); return id; }
+-static uint32_t glsl1(Spv *s, uint32_t inst, uint32_t a0) { return result3(s, &s->func, SpvOpExtInst, t_float(s), s->glsl_ext, inst, a0); }
++static int half_fwd_on;
++static uint32_t glsl2(Spv *s, uint32_t inst, uint32_t a0, uint32_t a1);
++static uint32_t glsl1(Spv *s, uint32_t inst, uint32_t a0) {
++	if (half_fwd_on == 1 && (inst == GLSLSqrt || inst == GLSLInverseSqrt || inst == GLSLLog2)) a0 = result3(s, &s->func, SpvOpSelect, t_float(s), result2(s, &s->func, SpvOpFOrdGreaterThan, t_bool(s), a0, c_float(s, -1e-3f)), glsl2(s, GLSLFMax, a0, c_float(s, 1e-30f)), a0);   /* (a clearly negative one stays a NaN, which the programs' min and max drop) */
++	return result3(s, &s->func, SpvOpExtInst, t_float(s), s->glsl_ext, inst, a0); }
+ static uint32_t glsl2(Spv *s, uint32_t inst, uint32_t a0, uint32_t a1) {
+ 	uint32_t id = nid(s); INS(&s->func, SpvOpExtInst, t_float(s), id, s->glsl_ext, inst, a0, a1); return id;
+ }
+@@ -180,6 +184,7 @@ typedef struct {
+ 	uint32_t var_r, var_pa, var_o, var_i;        /* Private arrays */
+ 	uint32_t var_sa;                               /* Uniform block instance (SA) */
+ 	uint32_t var_p;                                 /* Private bool[4] predicates (always false: VTST/VTSTMSK unsupported here) */
++	uint32_t var_tx;   /* Private vec4: a texel through srgb_fixup */
+ 	uint32_t var_idx;                                /* Private uint[2] index registers idx1/idx2 (UsseInst.idx), zero-initialised */
+ 	uint32_t smp_sampler[16];                          /* UniformConstant sampled-image vars actually used, 0 if unused */
+ 	uint32_t t_simg, t_simg_cube;                        /* their OpTypeSampledImage (2D, and a 6-layer 2D array for cube units), to OpLoad through */
+@@ -263,7 +268,34 @@ static int f16_mode(void) {
+ 	if (m < 0) { const char *e = getenv("RECOMP_GPU_F16"); m = !e || !*e || !strcmp(e, "masked") ? 1 : !strcmp(e, "native") ? 2 : 0; }
+ 	return m;
+ }
++/* p11: a fragment module's halves kept as the floats they came from. A half's bits (raw id) remember the float they were made
++ * from or widened to (hf), and each TEMP/PA/O word's two lanes remember the raw id last written or read there (hl): a read finds
++ * the float itself, and the pack, the insert, the extract and the unpack are dead code. Only what dominates: a merge drops what
++ * its block wrote and every pairing made inside it. (Values keep F32 precision where the register would have rounded.) */
++static int half_fwd_on;   /* this translation's (a fragment program) */
++static struct { uint32_t *f, cap; } hf; static uint32_t hl[4][256][2], hl_save[12][4][256][2], hl_id[12]; static int hl_n;
++static void hf_put(uint32_t raw, uint32_t f) {
++	if (!half_fwd_on) return;
++	if (raw >= hf.cap) { uint32_t c = (raw + 1024) * 2; hf.f = realloc(hf.f, c * 4); memset(hf.f + hf.cap, 0, (c - hf.cap) * 4); hf.cap = c; }
++	hf.f[raw] = f;
++}
++static uint32_t hf_get(uint32_t raw) { return half_fwd_on && raw < hf.cap ? hf.f[raw] : 0; }
++static uint32_t *hl_at(int bank, int num) { int b = bank == BK_TEMP ? 0 : bank == BK_PA ? 1 : bank == BK_O ? 2 : bank == BK_SA ? 3 : -1; return half_fwd_on && b >= 0 ? hl[b][(uint32_t)num % (b == 3 ? 256 : 160)] : 0; }
++static void hl_clear(void) { memset(hl, 0, sizeof hl); }
++static void hl_reset(int on) { half_fwd_on = on; hl_clear(); hl_n = 0; if (hf.cap) memset(hf.f, 0, hf.cap * 4); }
++static void hl_enter(Spv *s) { if (!half_fwd_on) return; memcpy(hl_save[hl_n], hl, sizeof hl); hl_id[hl_n++] = s->next_id; }
++static void hl_leave(Spv *s) {
++	if (!half_fwd_on) return;
++	hl_n--; const uint32_t from = hl_id[hl_n];
++	for (uint32_t i = 0; i < hf.cap && i < s->next_id; i++) if (hf.f[i] >= from) hf.f[i] = 0;
++	for (int b = 0; b < 4; b++) for (int w = 0; w < 256; w++) for (int k = 0; k < 2; k++) if (hl[b][w][k] != hl_save[hl_n][b][w][k] || hl[b][w][k] >= from) hl[b][w][k] = 0;
++}
++static uint32_t half_to_float_1(Spv *s, uint32_t h_u32);
+ static uint32_t half_to_float_spv(Spv *s, uint32_t h_u32) {
++	uint32_t f = hf_get(h_u32); if (f) return f;
++	f = half_to_float_1(s, h_u32); hf_put(h_u32, f); return f;
++}
++static uint32_t half_to_float_1(Spv *s, uint32_t h_u32) {
+ 	if (f16_mode()) {   /* GLSL.std.450 UnpackHalf2x16: the low half of the word, exact */
+ 		uint32_t v2 = result3(s, &s->func, SpvOpExtInst, t_vec(s, t_float(s), 2), s->glsl_ext, 62 /*UnpackHalf2x16*/, h_u32);
+ 		return composite_extract1(s, t_float(s), v2, 0);
+@@ -298,7 +330,13 @@ static uint32_t half_to_float_spv(Spv *s, uint32_t h_u32) {
+  * to half as 0x4000 (2.0), turning black/transparent texels white once draws finally reached the
+  * screen. Denormals, flush-to-zero, overflow-to-infinity and NaN's quiet bit are all handled now,
+  * via OpSelect instead of real branches (this pass stays single-basic-block throughout). */
+-static uint32_t float_to_half_spv(Spv *s, uint32_t f) {
++static uint32_t float_to_half_1(Spv *s, uint32_t f);
++static uint32_t float_to_half_spv(Spv *s, uint32_t f) { uint32_t h = float_to_half_1(s, f); hf_put(h, half_fwd_on == 2 ? half_to_float_1(s, h) : f); return h; }   /* (2: rounded all the same, for the test against a module without this) */
++static uint32_t float_to_half_1(Spv *s, uint32_t f) {
++	if (half_fwd_on) {   /* a fragment's: the GPU's own conversion (nearest, overflow to infinity) */
++		uint32_t v = result2(s, &s->func, SpvOpCompositeConstruct, t_vec(s, t_float(s), 2), f, c_float(s, 0.0f));
++		return uop2(s, SpvOpBitwiseAnd, result3(s, &s->func, SpvOpExtInst, t_uint(s), s->glsl_ext, 58 /*PackHalf2x16*/, v), c_uint(s, 0xffffu));
++	}
+ 	if (f16_mode()) {
+ 		uint32_t bits = result1(s, &s->func, SpvOpBitcast, t_uint(s), f), src = f;
+ 		uint32_t e = result3(s, &s->func, SpvOpBitFieldUExtract, t_uint(s), bits, c_uint(s, 23), c_uint(s, 8));
+@@ -509,7 +547,9 @@ static uint32_t read_raw_comp(Gen *g, const UOperand *o, int repeat_off, int com
+ 	} else {
+ 		int lane; RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
+ 		if (!p.ok) { *ok = 0; return c_uint(s, 0); }
+-		v = extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane);
++		uint32_t *hc = o->type == TY_F16 ? hl_at(o->bank, (int)o->num + repeat_off + ch / 2) : 0;
++		if (hc && hc[lane]) v = hc[lane];
++		else { v = extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane); if (hc) hc[lane] = v; }
+ 	}
+ 	if (o->negabs & 2) {
+ 		uint32_t isneg = result2(s, &s->func, SpvOpSLessThan, t_bool(s), result1(s, &s->func, SpvOpBitcast, t_int(s), v), c_int(s, 0));
+@@ -533,6 +573,11 @@ static void write_raw_comp(Gen *g, const UOperand *o, int repeat_off, int comp,
+ 	int lane; RegPtr p = lane_ptr(g, o, repeat_off, comp, &lane);
+ 	if (!p.ok) { *ok = 0; return; }
+ 	int bits = lane_bits(o->type);
++	if (half_fwd_on) {
++		uint32_t *hc = hl_at(o->bank, (int)o->num + repeat_off + comp / lpw_of(o->type));
++		if (hc) { if (o->type == TY_F16) hc[lane] = hf_get(raw) ? raw : 0; else hc[0] = hc[1] = 0; }
++		else if (o->bank == BK_IDXD1 || o->bank == BK_IDXD2) hl_clear();   /* (any word) */
++	}
+ 	if (bits == 32) { store(s, p.ptr, raw); return; }
+ 	store(s, p.ptr, bitfield_insert(s, load(s, t_uint(s), p.ptr), raw, c_uint(s, (uint32_t)(lane * bits)), c_uint(s, (uint32_t)bits)));
+ }
+@@ -561,7 +606,10 @@ static uint32_t read_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp,
+ 	} else {
+ 		int lane; RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
+ 		if (!p.ok) { *supported = 0; return c_float(s, 0); }
+-		v = lane_to_float_spv(s, extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane), o->type);
++		uint32_t *hc = o->type == TY_F16 ? hl_at(o->bank, (int)o->num + repeat_off + ch / 2) : 0, raw;
++		if (hc && hc[lane]) raw = hc[lane];
++		else { raw = extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane); if (hc) hc[lane] = raw; }
++		v = lane_to_float_spv(s, raw, o->type);
+ 	}
+ 	if (o->negabs & 2) v = glsl1(s, GLSLFAbs, v);
+ 	if (o->negabs & 1) v = result1(s, &s->func, SpvOpFNegate, t_float(s), v);
+@@ -569,6 +617,10 @@ static uint32_t read_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp,
+ }
+ /* write one float component in the destination's type -- write_f32 */
+ static void write_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp, uint32_t fval, int *supported) {
++	if (half_fwd_on == 1 && fpi_widened(o)) {
++		RegPtr p = fpi_word(g, o, repeat_off, comp); if (!p.ok) { *supported = 0; return; }
++		store(&g->s, p.ptr, result1(&g->s, &g->s.func, SpvOpBitcast, t_uint(&g->s), fval)); return;
++	}
+ 	write_raw_comp(g, o, repeat_off, comp, float_to_lane_spv(&g->s, fval, o->type), supported);
+ }
+ /* a destination written as packed F16 (two lanes/word): SMP overrides its dst.type to F16 by hand
+@@ -708,7 +760,7 @@ static void du_eval_spv(Gen *g, const UsseDual *v, int dop, const int8_t *sx, ui
+ 	case DU_VMUL: for (int c = 0; c < n; c++) r[c] = fop2(s, SpvOpFMul, du_src_spv(g, v, sx[0], c, ok), du_src_spv(g, v, sx[1], c, ok)); break;
+ 	case DU_VADD: for (int c = 0; c < n; c++) r[c] = fop2(s, SpvOpFAdd, du_src_spv(g, v, sx[0], c, ok), du_src_spv(g, v, sx[1], c, ok)); break;
+ 	case DU_VMOV: for (int c = 0; c < n; c++) r[c] = du_src_spv(g, v, sx[0], c, ok); break;
+-	case DU_FRSQ: r[0] = fop2(s, SpvOpFDiv, c_float(s, 1), glsl1(s, GLSLSqrt, du_src_spv(g, v, sx[0], 0, ok))); break;
++	case DU_FRSQ: r[0] = half_fwd_on == 1 ? glsl1(s, GLSLInverseSqrt, du_src_spv(g, v, sx[0], 0, ok)) : fop2(s, SpvOpFDiv, c_float(s, 1), glsl1(s, GLSLSqrt, du_src_spv(g, v, sx[0], 0, ok))); break;
+ 	case DU_FRCP: r[0] = fop2(s, SpvOpFDiv, c_float(s, 1), du_src_spv(g, v, sx[0], 0, ok)); break;
+ 	case DU_FMAD: r[0] = fop2(s, SpvOpFAdd, fop2(s, SpvOpFMul, du_src_spv(g, v, sx[0], 0, ok), du_src_spv(g, v, sx[1], 0, ok)), du_src_spv(g, v, sx[2], 0, ok)); break;
+ 	case DU_FADD: r[0] = fop2(s, SpvOpFAdd, du_src_spv(g, v, sx[0], 0, ok), du_src_spv(g, v, sx[1], 0, ok)); break;
+@@ -931,7 +983,9 @@ static void emit_vpck(Gen *g, const UOp *op, int *ok) {
+ 				if (!p.ok) { *ok = 0; return; }
+ 				word = load(s, t_uint(s), p.ptr);
+ 			}
+-			rawv = widened ? float_to_half_spv(s, result1(s, &s->func, SpvOpBitcast, t_float(s), word)) : extract_lane_spv(s, word, src->type, idx % lpw);
++			uint32_t *hc = !widened && src->type == TY_F16 ? hl_at(src->bank, base + idx / 2) : 0;
++			if (hc && hc[idx & 1]) rawv = hc[idx & 1];
++			else rawv = widened ? float_to_half_spv(s, result1(s, &s->func, SpvOpBitcast, t_float(s), word)) : extract_lane_spv(s, word, src->type, idx % lpw);
+ 			if (op->sub) out = float_to_lane_norm_spv(s, lane_to_float_norm_spv(s, rawv, op->s1.type), op->dst.type);
+ 			else if (!src_float && !dst_float) out = rawv;
+ 			else {
+@@ -1239,7 +1293,38 @@ static uint32_t srgb_mask_comp(Gen *g, int comp) {
+ 	INS(&s->func, SpvOpAccessChain, g->ptr_sa_u, id, g->var_sa, c_uint(s, 3), c_uint(s, (uint32_t)comp));
+ 	return load(s, t_uint(s), id);
+ }
++static uint32_t srgb_fixup_all(Gen *g, int unit, uint32_t texel);
+ static uint32_t srgb_fixup(Gen *g, int unit, uint32_t texel) {
++	if (!half_fwd_on) return srgb_fixup_all(g, unit, texel);
++	Spv *s = &g->s; uint32_t tf = t_float(s), tb = t_bool(s), v4 = t_vec(s, tf, 4), bit = c_uint(s, 1u << (unit & 15)), zero = c_uint(s, 0);
++	if (!g->var_tx) g->var_tx = global_var(s, t_ptr(s, SpvStoragePrivate, v4), SpvStoragePrivate, 0);
++	uint32_t dm = srgb_mask_comp(g, 0), em = srgb_mask_comp(g, 1);
++	uint32_t any = result2(s, &s->func, SpvOpINotEqual, tb, uop2(s, SpvOpBitwiseAnd, uop2(s, SpvOpBitwiseOr, dm, em), bit), zero);
++	uint32_t fix = nid(s), merge = nid(s), ldec = nid(s), lenc = nid(s), m2 = nid(s);
++	store(s, g->var_tx, texel);
++	INS(&s->func, SpvOpSelectionMerge, merge, 0); INS(&s->func, SpvOpBranchConditional, any, fix, merge);
++	INS(&s->func, SpvOpLabel, fix);
++	uint32_t dec = result2(s, &s->func, SpvOpINotEqual, tb, uop2(s, SpvOpBitwiseAnd, dm, bit), zero), x[3], r[3], a = composite_extract1(s, tf, texel, 3);
++	for (int c = 0; c < 3; c++) x[c] = fclamp(s, composite_extract1(s, tf, texel, (uint32_t)c), 0.0f, 1.0f);
++	INS(&s->func, SpvOpSelectionMerge, m2, 0); INS(&s->func, SpvOpBranchConditional, dec, ldec, lenc);
++	INS(&s->func, SpvOpLabel, ldec);   /* the decode curve as a polynomial: within 0.7 of a byte's step of the exact one */
++	for (int c = 0; c < 3; c++) {
++		static const float k[4] = { 0.0602567f, 0.3477578f, 0.9499217f, -0.3638105f };
++		uint32_t p = c_float(s, k[3]);
++		for (int j = 2; j >= 0; j--) p = fop2(s, SpvOpFAdd, fop2(s, SpvOpFMul, x[c], p), c_float(s, k[j]));
++		r[c] = fop2(s, SpvOpFMul, x[c], p);
++	}
++	uint32_t o1 = nid(s); INS(&s->func, SpvOpCompositeConstruct, v4, o1, r[0], r[1], r[2], a); store(s, g->var_tx, o1);
++	INS(&s->func, SpvOpBranch, m2); INS(&s->func, SpvOpLabel, lenc);
++	for (int c = 0; c < 3; c++)
++		r[c] = result3(s, &s->func, SpvOpSelect, tf, result2(s, &s->func, SpvOpFOrdLessThanEqual, tb, x[c], c_float(s, 0.0031308f)), fop2(s, SpvOpFMul, x[c], c_float(s, 12.92f)),
++		               fop2(s, SpvOpFSub, fop2(s, SpvOpFMul, c_float(s, 1.055f), glsl2(s, GLSLPow, x[c], c_float(s, 1.0f / 2.4f))), c_float(s, 0.055f)));
++	uint32_t o2 = nid(s); INS(&s->func, SpvOpCompositeConstruct, v4, o2, r[0], r[1], r[2], a); store(s, g->var_tx, o2);
++	INS(&s->func, SpvOpBranch, m2); INS(&s->func, SpvOpLabel, m2);
++	INS(&s->func, SpvOpBranch, merge); INS(&s->func, SpvOpLabel, merge);
++	return load(s, v4, g->var_tx);
++}
++static uint32_t srgb_fixup_all(Gen *g, int unit, uint32_t texel) {
+ 	Spv *s = &g->s; uint32_t tf = t_float(s), tb = t_bool(s), tu = t_uint(s), bit = c_uint(s, 1u << (unit & 15));
+ 	uint32_t dec = result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 0), bit), c_uint(s, 0));
+ 	uint32_t enc = result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 1), bit), c_uint(s, 0));
+@@ -1353,6 +1438,7 @@ static void emit_ldst(Gen *g, const UOp *op, const UOp *code, int i, int *ok) {
+ 		if (op->dst.bank == BK_IDXD1 || op->dst.bank == BK_IDXD2) continue;   /* usse.c's exec_ldst stores with bank_write_raw, which drops indexed words */
+ 		RegPtr p = bank_ptr(g, op->dst.bank, op->dst.num + k);
+ 		if (!p.ok) { *ok = 0; return; }
++		{ uint32_t *hc = hl_at(op->dst.bank, op->dst.num + k); if (hc) hc[0] = hc[1] = 0; }
+ 		store(s, p.ptr, word);
+ 	}
+ }
+@@ -1408,6 +1494,7 @@ static void emit_ldst_target(Gen *g, const UOp *op, const UOp *code, int i, int
+ 		if (op->dst.bank == BK_IDXD1 || op->dst.bank == BK_IDXD2) continue;
+ 		RegPtr p = bank_ptr(g, op->dst.bank, op->dst.num + k);
+ 		if (!p.ok) { *ok = 0; return; }
++		{ uint32_t *hc = hl_at(op->dst.bank, op->dst.num + k); if (hc) hc[0] = hc[1] = 0; }
+ 		store(s, p.ptr, word);
+ 	}
+ }
+@@ -1415,6 +1502,7 @@ static void emit_limm(Gen *g, const UOp *op, int *ok) {
+ 	if (op->dst.bank == BK_IDXD1 || op->dst.bank == BK_IDXD2) return;   /* usse.c's exec_limm: bank_write_raw drops indexed words */
+ 	RegPtr p = bank_ptr(g, op->dst.bank, op->dst.num);
+ 	if (!p.ok) { *ok = 0; return; }
++	{ uint32_t *hc = hl_at(op->dst.bank, op->dst.num); if (hc) hc[0] = hc[1] = 0; }
+ 	store(&g->s, p.ptr, c_uint(&g->s, (uint32_t)op->imm));
+ }
+ /* KILL: op->imm 0 is unconditional; 1/2 test !p[0]/!p[1]; 3 (else) tests p[0] (exec_kill's own
+@@ -1709,7 +1797,7 @@ static void emit_frag_epilogue(Gen *g, int *ok) {
+ 		for (int k = 0; k < 4; k++) w[k] = k < n ? read_raw_comp(g, &o, 0, k, ok) : c_uint(s, 0);
+ 		for (int c = 0; c < 4; c++) {
+ 			if (g->color_kind == 2) comp[c] = result1(s, &s->func, SpvOpBitcast, t_float(s), w[c]);                 /* RGBA32F: a word a channel */
+-			else if (g->color_kind == 1) comp[c] = half_to_float_spv(s, extract_lane_spv(s, w[c / 2], TY_F16, c & 1));   /* RGBA16F: halves */
++			else if (g->color_kind == 1) { uint32_t *hc = hl_at(o.bank, (int)o.num + c / 2); comp[c] = half_to_float_spv(s, c / 2 < n && hc && hc[c & 1] ? hc[c & 1] : extract_lane_spv(s, w[c / 2], TY_F16, c & 1)); }   /* RGBA16F: halves */
+ 			else comp[c] = fop2(s, SpvOpFDiv, result1(s, &s->func, SpvOpConvertUToF, t_float(s), extract_lane_spv(s, w[0], TY_U8, c)), c_float(s, 255.0f));   /* RGBA8: bytes */
+ 		}
+ 		if (!*ok) return;
+@@ -1988,6 +2076,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 	g.color_kind = color_kind;
+ 	Spv *s = &g.s;
+ 	g.is_fragment = usse_is_fragment(prog);
++	{ static int on = -1; if (on < 0) { const char *e = getenv("RECOMP_GPU_HALF_FWD"); on = e && *e ? atoi(e) : 1; } hl_reset(g.is_fragment ? on : 0); }
+ 	g.cube_mask = cube_mask;
+ 	g.snap_mask = g.is_fragment ? snap_mask : 0;
+ 	g.vl = vl; g.fl = fl;
+@@ -2260,7 +2349,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 	for (int tap = 0; tap < taps && ok; tap++) {
+ 		if (taps > 1) {
+ 			int side = taps == 16 ? 4 : taps == 9 ? 3 : 2;
+-			if (tap) { for (int k = 0; k < 6; k++) store(s, pcf_vars[k], pcf_saved[k]); memcpy(g.inc, pcf_inc0, sizeof pcf_inc0); }
++			if (tap) { hl_clear(); for (int k = 0; k < 6; k++) store(s, pcf_vars[k], pcf_saved[k]); memcpy(g.inc, pcf_inc0, sizeof pcf_inc0); }
+ 			if (g.motion) { g.var_sa = tap ? g.var_sa_prev : var_sa_now; g.pos_only = tap; }
+ 			else if (lerp) { if (tap) emit_frag_color_preload(&g, c_vec4(s, 1.0f), &ok); }
+ 			else {
+@@ -2271,7 +2360,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 		struct { int end; uint32_t merge; } brstack[8]; int nbr = 0;
+ 		for (int i = 0; i < n && ok; i++) {
+ 			const UOp *op = &code[i];
+-			while (nbr && brstack[nbr - 1].end <= i) { INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].merge); nbr--; }
++			while (nbr && brstack[nbr - 1].end <= i) { INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].merge); nbr--; hl_leave(s); }
+ 			if (op->op == OP_BR) {
+ 				int target = i + (int)op->imm;
+ 				if (op->pred_kind == 0 || op->imm <= 0 || op->args[0] || target > n || (nbr && target > brstack[nbr - 1].end) || nbr >= 8) {
+@@ -2283,7 +2372,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 				uint32_t then = nid(s), merge = nid(s);
+ 				INS(&s->func, SpvOpSelectionMerge, merge, 0 /*None*/);
+ 				INS(&s->func, SpvOpBranchConditional, run, then, merge);
+-				INS(&s->func, SpvOpLabel, then);
++				INS(&s->func, SpvOpLabel, then); hl_enter(s);
+ 				brstack[nbr].end = target; brstack[nbr].merge = merge; nbr++;
+ 				continue;
+ 			}
+@@ -2299,7 +2388,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 				uint32_t then = nid(s); pred_merge = nid(s);
+ 				INS(&s->func, SpvOpSelectionMerge, pred_merge, 0 /*None*/);
+ 				INS(&s->func, SpvOpBranchConditional, cond, then, pred_merge);
+-				INS(&s->func, SpvOpLabel, then);
++				INS(&s->func, SpvOpLabel, then); hl_enter(s);
+ 			} else if (op->pred_kind != 0 && op->op != OP_NOP) { snprintf(m.err, sizeof m.err, "predicated %s at instruction %d", op->op == OP_KILL ? "KILL" : "branch", i); ok = 0; break; }
+ 			switch (op->op) {
+ 			case OP_NOP: break;
+@@ -2333,7 +2422,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 			case OP_LDST: if (g.is_fragment) emit_ldst_target(&g, op, code, i, &ok); else emit_ldst(&g, op, code, i, &ok); break;
+ 			default: ok = 0; break;
+ 			}
+-			if (pred_merge) { INS(&s->func, SpvOpBranch, pred_merge); INS(&s->func, SpvOpLabel, pred_merge); }
++			if (pred_merge) { INS(&s->func, SpvOpBranch, pred_merge); INS(&s->func, SpvOpLabel, pred_merge); hl_leave(s); }
+ 			if (!ok) snprintf(m.err, sizeof m.err, "unsupported at primary instruction %d (op %d)%s%s", i, op->op, g.why[0] ? ": " : "", g.why);
+ 			{	/* RECOMP_PROBE=t|p|o:<word>@<instr>: the register word as of this instruction, for emit_frag_epilogue */
+ 				const char *pr = probe_env(); const char *at = pr ? strchr(pr, '@') : 0;
+@@ -2341,7 +2430,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
+ 				if (ok && at && atoi(at + 1) == i && vmode == !g.is_fragment) { RegPtr rp = bank_ptr(&g, bl == 't' ? BK_TEMP : bl == 'p' ? BK_PA : BK_O, atoi(pr + 2)); if (rp.ok) g.probe_id = load(&g.s, t_uint(&g.s), rp.ptr); }
+ 			}
+ 		}
+-		while (ok && nbr) { INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].merge); nbr--; }   /* ranges ending at the program's end */
++		while (ok && nbr) { INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].merge); nbr--; hl_leave(s); }   /* ranges ending at the program's end */
+ 		if (ok) { if (g.is_fragment) emit_frag_epilogue(&g, &ok); else emit_vert_epilogue(&g, &ok); }
+ 		if (g.motion && ok && !tap) store(s, g.var_mv_cur, load(s, t_v4, g.var_pos));   /* (this frame's position, as gl_Position got it) */
+ 		if (taps > 1 && ok && g.is_fragment) { uint32_t col = load(s, t_v4, g.var_frag_color); if (lerp) lerp_col[tap] = col; else pcf_acc = pcf_acc ? result2(s, &s->func, SpvOpFAdd, t_v4, pcf_acc, col) : col; }
+@@ -2421,3 +2510,5 @@ SpirvModule usse_spirv_null_fragment(void) {
+ 	free(s.caps.w); free(s.ext.w); free(s.memmodel.w); free(s.entry.w); free(s.execmodes.w); free(s.decos.w); free(s.types.w); free(s.func.w);
+ 	return m;
+ }
++
++/* p11 */
+diff --git a/src/ui/window.c b/src/ui/window.c
+index 22b70bd..cebd4e4 100644
+--- a/src/ui/window.c
++++ b/src/ui/window.c
+@@ -1132,6 +1132,21 @@ void window_run(void *(*fn)(void *), void *arg) {
+ 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP && e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) { pad_back = 0; pad_combo_latch = 0; }
+ 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_START) pad_start = 1;
+ 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP && e.gbutton.button == SDL_GAMEPAD_BUTTON_START) { pad_start = 0; pad_combo_latch = 0; }
++			{	/* L3 + R3 (the Vita has no stick clicks): the world at twice the points across, and back */
++				static int l3, r3, latch;
++				if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
++					const int dn = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
++					if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) l3 = dn;
++					if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) r3 = dn;
++					if (!l3 && !r3) latch = 0;
++					if (l3 && r3 && !latch) {
++						latch = 1; const int on = !settings_int("full_res_world", 0);
++						settings_set_int("full_res_world", on); settings_save();
++						fprintf(stderr, "    picture: the world at %s\n", on ? "1440x408" : "720x408");
++						overlay_toast(on ? "Imagem: alta" : "Imagem: normal", 2.0);
++					}
++				}
++			}
+ 			if (pad_back && pad_start && !pad_combo_latch) { pad_combo_latch = 1; fprintf(stderr, "    menu: Select+Start\n"); overlay_toggle(); if (overlay_is_open()) { buttons = 0; touch_down = 0; gamepad_touch_release(); } }
+ 			/* a pad plugged in or out: the menu's ImGui keeps its own list of pads and learns of a change only from these
+ 			 * events, which reached it only while it was open -- a pad connected during play then did nothing in the menu
+@@ -1512,6 +1527,9 @@ void window_run(void *(*fn)(void *), void *arg) {
+ 			const uint64_t period = (uint64_t)(1e6 / (dm && dm->refresh_rate > 1 ? dm->refresh_rate : 60.0f));
+ 			while (!__atomic_load_n(&gnew, __ATOMIC_ACQUIRE) && !__atomic_load_n(&new_frame, __ATOMIC_ACQUIRE) && now_us() - last_paced_us < period) SDL_DelayPrecise(250000);
+ 			last_paced_us = now_us();
++			static uint64_t last_present;
++			if (!__atomic_load_n(&gnew, __ATOMIC_ACQUIRE) && !__atomic_load_n(&new_frame, __ATOMIC_ACQUIRE) && !swap_dirty && !overlay_is_open() && !overlay_dialog_active() && !overlay_game_paused() && last_paced_us - last_present < 200000) continue;
++			last_present = last_paced_us;
+ 		}
+ 		uint64_t t_blit0 = now_us();
+ 		SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
+@@ -1657,3 +1675,7 @@ void window_run(void *(*fn)(void *), void *arg) {
+ 
+ 	}
+ }
++
++/* p10 */
++
++/* p12 */

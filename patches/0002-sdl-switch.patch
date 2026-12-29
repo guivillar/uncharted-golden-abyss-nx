@@ -1,0 +1,254 @@
+diff --git a/src/dynapi/SDL_dynapi.h b/src/dynapi/SDL_dynapi.h
+index 786d86e..da844c8 100644
+--- a/src/dynapi/SDL_dynapi.h
++++ b/src/dynapi/SDL_dynapi.h
+@@ -70,6 +70,10 @@
+ #endif
+ 
+ // everyone else. This is where we turn on the API if nothing forced it off.
++#ifdef __SWITCH__
++#undef SDL_DYNAMIC_API
++#define SDL_DYNAMIC_API 0
++#endif
+ #ifndef SDL_DYNAMIC_API
+ #define SDL_DYNAMIC_API 1
+ #endif
+diff --git a/src/filesystem/dummy/SDL_sysfilesystem.c b/src/filesystem/dummy/SDL_sysfilesystem.c
+index 2df8ec4..0be9a6f 100644
+--- a/src/filesystem/dummy/SDL_sysfilesystem.c
++++ b/src/filesystem/dummy/SDL_sysfilesystem.c
+@@ -29,8 +29,7 @@
+ 
+ char *SDL_SYS_GetBasePath(void)
+ {
+-    SDL_Unsupported();
+-    return NULL;
++    return SDL_strdup("sdmc:/switch/uncharted-nx/");
+ }
+ 
+ char *SDL_SYS_GetExeName(void)
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+index 0c738dc..d2e6ee0 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -943,6 +943,7 @@ typedef struct VulkanCommandBuffer
+     VulkanRenderer *renderer;
+ 
+     VkCommandBuffer commandBuffer;
++    int nxq, nxn; Uint64 nxk[63]; Uint32 nxw, nxh;
+     VulkanCommandPool *commandPool;
+ 
+     VulkanPresentData *presentDatas;
+@@ -4943,6 +4944,100 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+ 
+ // Command Buffers
+ 
++/* the GPU's time by render target: two timestamps a pass, read when the command buffer is done (the Switch build's) */
++#define NXQ_CMDS 64
++#define NXQ_EACH 128
++static VkQueryPool nxq_pool; static int nxq_state; static Uint8 nxq_used[NXQ_CMDS];
++static struct { Uint64 key, ticks; Uint32 n; } nxq_sum[24]; static int nxq_nsum; static Uint64 nxq_cmds, nxq_ncmd, nxq_said;
++static void nxq_begin(VulkanRenderer *r, VulkanCommandBuffer *c) {
++    c->nxq = -1; c->nxn = 0;
++    SDL_LockMutex(r->acquireUniformBufferLock);
++    if (!nxq_state) {
++        VkQueryPoolCreateInfo i; SDL_zero(i); i.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO; i.queryType = VK_QUERY_TYPE_TIMESTAMP; i.queryCount = NXQ_CMDS * NXQ_EACH;
++        nxq_state = r->vkCreateQueryPool(r->logicalDevice, &i, NULL, &nxq_pool) == VK_SUCCESS ? 1 : -1;
++    }
++    if (nxq_state > 0) for (int k = 0; k < NXQ_CMDS; k++) if (!nxq_used[k]) { nxq_used[k] = 1; c->nxq = k; break; }
++    SDL_UnlockMutex(r->acquireUniformBufferLock);
++    if (c->nxq < 0) return;
++    r->vkCmdResetQueryPool(c->commandBuffer, nxq_pool, c->nxq * NXQ_EACH, NXQ_EACH);
++    r->vkCmdWriteTimestamp(c->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, nxq_pool, c->nxq * NXQ_EACH);
++}
++static void nxq_ts(VulkanRenderer *r, VulkanCommandBuffer *c, int q) {
++    if (c->nxq >= 0) r->vkCmdWriteTimestamp(c->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, nxq_pool, c->nxq * NXQ_EACH + q);
++}
++static void nxq_pass(VulkanRenderer *r, VulkanCommandBuffer *c, Uint32 w, Uint32 h, Uint32 colors, bool depth) {
++    if (c->nxq < 0 || c->nxn >= 63) { c->nxn = 64; return; }
++    c->nxk[c->nxn] = (Uint64)w << 32 | h << 8 | colors << 1 | (depth ? 1 : 0); nxq_ts(r, c, 2 + 2 * c->nxn);
++}
++static void nxq_pass_end(VulkanRenderer *r, VulkanCommandBuffer *c) {
++    if (c->nxq < 0 || c->nxn >= 63) return;
++    nxq_ts(r, c, 3 + 2 * c->nxn); c->nxn++;
++}
++static void nxq_done(VulkanRenderer *r, VulkanCommandBuffer *c, bool cancel) {
++    if (c->nxq < 0) return;
++    Uint64 t[NXQ_EACH]; const int n = c->nxn > 63 ? 63 : c->nxn;
++    const bool ok = !cancel && r->vkGetQueryPoolResults(r->logicalDevice, nxq_pool, c->nxq * NXQ_EACH, 2 + 2 * n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
++    SDL_LockMutex(r->acquireUniformBufferLock);
++    nxq_used[c->nxq] = 0; c->nxq = -1;
++    if (ok && t[1] >= t[0]) {
++        nxq_cmds += t[1] - t[0]; nxq_ncmd++;
++        for (int i = 0; i < n; i++) {
++            int k = 0; while (k < nxq_nsum && nxq_sum[k].key != c->nxk[i]) k++;
++            if (k == nxq_nsum) { if (k == 24) continue; nxq_nsum++; nxq_sum[k].key = c->nxk[i]; nxq_sum[k].ticks = 0; nxq_sum[k].n = 0; }
++            if (t[3 + 2 * i] >= t[2 + 2 * i]) nxq_sum[k].ticks += t[3 + 2 * i] - t[2 + 2 * i];
++            nxq_sum[k].n++;
++        }
++    }
++    const Uint64 now = SDL_GetTicks();
++    if (now - nxq_said >= 5000) {
++        char b[1400]; int at = 0; const double ms = r->physicalDeviceProperties.properties.limits.timestampPeriod / 1e6;
++        b[0] = 0;
++        for (int k = 0; k < nxq_nsum && at < 1300; k++) at += SDL_snprintf(b + at, sizeof b - at, ", %ux%u c%u%s %.1f ms [%u]", (unsigned)(nxq_sum[k].key >> 32), (unsigned)(nxq_sum[k].key >> 8 & 0xffffff), (unsigned)(nxq_sum[k].key >> 1 & 127), nxq_sum[k].key & 1 ? "d" : "", nxq_sum[k].ticks * ms, (unsigned)nxq_sum[k].n);
++        SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "gpu passes: %.1f s, %u command buffers %.1f ms%s", (now - nxq_said) / 1000.0, (unsigned)nxq_ncmd, nxq_cmds * ms, b);
++        nxq_said = now; nxq_nsum = 0; nxq_cmds = nxq_ncmd = 0;
++    }
++    SDL_UnlockMutex(r->acquireUniformBufferLock);
++}
++/* one frame's draws timed one by one, every 10 s: only those of the renderer's drawing thread */
++__thread Uint64 nxp_tag; __thread int nxp_thread;
++#define NXP_N 2048
++static VkQueryPool nxp_pool; static int nxp_st; static Uint32 nxp_n; static Uint64 nxp_t0, nxp_last;
++static struct { Uint64 tag; Uint32 w, h, idx; } nxp_q[NXP_N];
++static void nxp_mark(VulkanRenderer *r, VulkanCommandBuffer *c, Uint64 tag, Uint32 w, Uint32 h, Uint32 idx) {
++    if (nxp_st != 1 || !nxp_thread || nxp_n >= NXP_N) return;
++    nxp_q[nxp_n].tag = tag; nxp_q[nxp_n].w = w; nxp_q[nxp_n].h = h; nxp_q[nxp_n].idx = idx;
++    r->vkCmdWriteTimestamp(c->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, nxp_pool, nxp_n++);
++}
++static void nxp_begin(VulkanRenderer *r, VulkanCommandBuffer *c) {
++    if (!nxp_thread) return;
++    const Uint64 now = SDL_GetTicks();
++    if (nxp_st == 0 && now > 20000 && now - nxp_last > 10000) {
++        if (!nxp_pool) { VkQueryPoolCreateInfo i; SDL_zero(i); i.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO; i.queryType = VK_QUERY_TYPE_TIMESTAMP; i.queryCount = NXP_N;
++            if (r->vkCreateQueryPool(r->logicalDevice, &i, NULL, &nxp_pool) != VK_SUCCESS) { nxp_st = -1; return; } }
++        r->vkCmdResetQueryPool(c->commandBuffer, nxp_pool, 0, NXP_N); nxp_n = 0; nxp_t0 = now; nxp_st = 1;
++    } else if (nxp_st == 1 && (now - nxp_t0 > 50 || nxp_n >= NXP_N)) nxp_st = 2;
++    else if (nxp_st == 2 && now - nxp_t0 > 1500) {
++        static Uint64 t[NXP_N]; static struct { Uint64 tag; Uint32 w, h, n; double x, y, xx, xy; } s[160]; int ns = 0; double all = 0;
++        nxp_st = 0; nxp_last = now;
++        if (!nxp_n || r->vkGetQueryPoolResults(r->logicalDevice, nxp_pool, 0, nxp_n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
++        const double us = r->physicalDeviceProperties.properties.limits.timestampPeriod / 1e3;
++        for (Uint32 i = 1; i < nxp_n; i++) {
++            if (!nxp_q[i].tag || t[i] < t[i - 1]) continue;
++            int k = 0; while (k < ns && (s[k].tag != nxp_q[i].tag || s[k].w != nxp_q[i].w || s[k].h != nxp_q[i].h)) k++;
++            if (k == ns) { if (ns == 160) continue; SDL_zero(s[ns]); s[ns].tag = nxp_q[i].tag; s[ns].w = nxp_q[i].w; s[ns].h = nxp_q[i].h; ns++; }
++            const double x = nxp_q[i].idx, y = (t[i] - t[i - 1]) * us;
++            s[k].n++; s[k].x += x; s[k].y += y; s[k].xx += x * x; s[k].xy += x * y; all += y;
++        }
++        SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "gpu draws: %u marks, %d program pairs, %.1f ms in %u ms of play", (unsigned)nxp_n, ns, all / 1000, 50u);
++        for (int o = 0; o < 28; o++) {
++            int b = -1; for (int k = 0; k < ns; k++) if (s[k].n && (b < 0 || s[k].y > s[b].y)) b = k;
++            if (b < 0) break;
++            const double d = s[b].n * s[b].xx - s[b].x * s[b].x, slope = d > 0 ? (s[b].n * s[b].xy - s[b].x * s[b].y) / d : 0, base = (s[b].y - slope * s[b].x) / s[b].n;
++            SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "gpu draws: %ux%u v %#x f %#x: %u draws, %.0f indices, %.0f us (%.1f a draw + %.2f per 1000 indices)", (unsigned)s[b].w, (unsigned)s[b].h, (unsigned)(s[b].tag >> 32), (unsigned)s[b].tag, (unsigned)s[b].n, s[b].x, s[b].y, base, slope * 1000);
++            s[b].n = 0;
++        }
++    }
++}
+ static bool VULKAN_INTERNAL_BeginCommandBuffer(
+     VulkanRenderer *renderer,
+     VulkanCommandBuffer *commandBuffer)
+@@ -4961,6 +5056,8 @@ static bool VULKAN_INTERNAL_BeginCommandBuffer(
+         &beginInfo);
+ 
+     CHECK_VULKAN_ERROR_AND_RETURN(result, vkBeginCommandBuffer, false);
++    nxq_begin(renderer, commandBuffer);
++    nxp_begin(renderer, commandBuffer);
+ 
+     return true;
+ }
+@@ -4969,6 +5066,7 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+     VulkanRenderer *renderer,
+     VulkanCommandBuffer *commandBuffer)
+ {
++    nxq_ts(renderer, commandBuffer, 1);
+     VkResult result = renderer->vkEndCommandBuffer(
+         commandBuffer->commandBuffer);
+ 
+@@ -5491,6 +5589,7 @@ static void VULKAN_DrawIndexedPrimitives(
+         firstIndex,
+         vertexOffset,
+         firstInstance);
++    nxp_mark(renderer, vulkanCommandBuffer, nxp_tag, vulkanCommandBuffer->nxw, vulkanCommandBuffer->nxh, numIndices);
+ }
+ 
+ static void VULKAN_DrawPrimitives(
+@@ -8053,6 +8152,8 @@ static void VULKAN_BeginRenderPass(
+     renderPassBeginInfo.renderArea.offset.x = 0;
+     renderPassBeginInfo.renderArea.offset.y = 0;
+ 
++    nxq_pass(renderer, vulkanCommandBuffer, framebufferWidth, framebufferHeight, numColorTargets, depthStencilTargetInfo != NULL);
++    vulkanCommandBuffer->nxw = framebufferWidth; vulkanCommandBuffer->nxh = framebufferHeight; nxp_mark(renderer, vulkanCommandBuffer, 0, 0, 0, 0);
+     renderer->vkCmdBeginRenderPass(
+         vulkanCommandBuffer->commandBuffer,
+         &renderPassBeginInfo,
+@@ -8219,6 +8320,7 @@ static void VULKAN_EndRenderPass(
+ 
+     renderer->vkCmdEndRenderPass(
+         vulkanCommandBuffer->commandBuffer);
++    nxq_pass_end(renderer, vulkanCommandBuffer);
+ 
+     for (i = 0; i < vulkanCommandBuffer->colorAttachmentSubresourceCount; i += 1) {
+         VULKAN_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+@@ -10571,6 +10673,7 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
+     VulkanCommandBuffer *commandBuffer,
+     bool cancel)
+ {
++    nxq_done(renderer, commandBuffer, cancel);
+     if (commandBuffer->autoReleaseFence) {
+         VULKAN_ReleaseFence(
+             (SDL_GPURenderer *)renderer,
+@@ -12181,7 +12284,12 @@ static bool VULKAN_INTERNAL_GetDeviceRank(
+      * example of a non-conformant driver that's built by default.
+      * -flibit
+      */
+-    if (!isConformant) {
++#ifndef __SWITCH__   /* (NVK on the Tegra X1 is not certified, and there is no other device) */
++    if (!isConformant)
++#else
++    if (0)
++#endif
++    {
+         return 0;
+     }
+ 
+@@ -13112,3 +13220,5 @@ SDL_GPUBootstrap VulkanDriver = {
+ };
+ 
+ #endif // SDL_GPU_VULKAN
++
++/* p10 */
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h b/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
+index a56beff..0e5d5c9 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
++++ b/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h
+@@ -106,6 +106,10 @@ VULKAN_DEVICE_FUNCTION(vkCmdDrawIndexedIndirect)
+ VULKAN_DEVICE_FUNCTION(vkCmdDrawIndirect)
+ VULKAN_DEVICE_FUNCTION(vkCmdEndRenderPass)
+ VULKAN_DEVICE_FUNCTION(vkCmdPipelineBarrier)
++VULKAN_DEVICE_FUNCTION(vkCreateQueryPool)
++VULKAN_DEVICE_FUNCTION(vkCmdResetQueryPool)
++VULKAN_DEVICE_FUNCTION(vkCmdWriteTimestamp)
++VULKAN_DEVICE_FUNCTION(vkGetQueryPoolResults)
+ VULKAN_DEVICE_FUNCTION(vkCmdResolveImage)
+ VULKAN_DEVICE_FUNCTION(vkCmdSetBlendConstants)
+ VULKAN_DEVICE_FUNCTION(vkCmdSetDepthBias)
+diff --git a/src/thread/pthread/SDL_systhread.c b/src/thread/pthread/SDL_systhread.c
+index f4d4c4d..1e877ab 100644
+--- a/src/thread/pthread/SDL_systhread.c
++++ b/src/thread/pthread/SDL_systhread.c
+@@ -187,7 +187,7 @@ SDL_ThreadID SDL_GetCurrentThreadID(void)
+ 
+ bool SDL_SYS_SetThreadPriority(SDL_ThreadPriority priority)
+ {
+-#ifdef SDL_PLATFORM_RISCOS
++#if defined(SDL_PLATFORM_RISCOS) || defined(__SWITCH__)
+     // FIXME: Setting thread priority does not seem to be supported
+     return true;
+ #else
+diff --git a/src/time/unix/SDL_systime.c b/src/time/unix/SDL_systime.c
+index f80dc2b..7af7ef3 100644
+--- a/src/time/unix/SDL_systime.c
++++ b/src/time/unix/SDL_systime.c
+@@ -201,7 +201,9 @@ bool SDL_TimeToDateTime(SDL_Time ticks, SDL_DateTime *dt, bool localTime)
+          * compliant way.
+          */
+ #if (_POSIX_VERSION >= 202405L) || (!defined(sun) && !defined(__sun))
++#ifndef __SWITCH__
+         dt->utc_offset = (int)tm->tm_gmtoff;
++#endif
+ #else
+         if (localTime) {
+             tzset();

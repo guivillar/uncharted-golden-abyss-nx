@@ -1,0 +1,37 @@
+# compilação
+work/
+out/
+*.o
+*.a
+*.xz
+*.elf
+*.nro
+*.nacp
+*.map
+
+# jogo e tudo o que é gerado a partir dele: NUNCA versionar
+game/
+recomp/
+app0/
+savedata/
+shader_cache/
+PCSA*/
+PCSF*/
+*.img
+*.gxp
+*.spv
+*.psarc
+*.pkg
+*.PUP
+shaders.txt
+
+# chaves e licenças do console: NUNCA versionar
+*.keys
+*.rif
+work.bin
+*zRIF*
+
+# registros dos testes
+log*.txt
+prof.bin
+settings*.ini
